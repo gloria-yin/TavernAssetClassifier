@@ -54,6 +54,11 @@ function installFixture(mode) {
   if (mode === 'malformed') f.extensionSettings.tavernAssetClassifier = { files: ['do not overwrite'] };
   f.manager = {
     activeCharacter: { id: 0 },
+    serviceSettings: { prompts: [
+      { identifier: 'main', name: 'Main entry', enabled: true },
+      { identifier: 'extra', name: 'Extra entry', enabled: false },
+    ] },
+    getPromptById(identifier) { return this.serviceSettings.prompts.find(prompt => prompt.identifier === identifier); },
     getPromptOrderForCharacter(character) { return f.orders[character.id]; },
     removePromptOrderForCharacter(character) { delete f.orders[character.id]; },
     addPromptOrderForCharacter(character, order) { f.orders[character.id] = copy(order); },
@@ -366,10 +371,10 @@ try {
   await waitFor('__fixture.diskCharacters["alpha.png"].data.extensions.tavernAssetClassifier?.presets.items.length===1');
   const dialogSaved = await evaluate('__fixture.diskCharacters["alpha.png"].data.extensions.tavernAssetClassifier.presets.items[0]');
   assert.equal(dialogSaved.presetName, 'Preset One', 'save must use the preset selected before the naming dialog');
-  assert.deepEqual(dialogSaved.promptOrder, await evaluate('__expectedPreset.promptOrder'));
+  assert.deepEqual(dialogSaved.promptEntries, await evaluate('__expectedPreset.promptEntries'));
   await evaluate(`__tac.applyPresetBinding(${JSON.stringify(dialogSaved)})`);
   assert.equal(await evaluate('__fixture.presetName'), 'Preset One');
-  assert.deepEqual(await evaluate('__fixture.orders[0]'), dialogSaved.promptOrder);
+  assert.deepEqual(await evaluate('__fixture.orders[0]'), [{ identifier: 'extra', enabled: true }, { identifier: 'main', enabled: false }]);
 
   await waitFor('!!document.querySelector(".tac-binding-update")');
   await evaluate(`__fixture.orders[0][0].enabled=false;window.__expectedPreset=__tac.capturePresetBinding('Dialog snapshot');document.querySelector('.tac-binding-update').click();`);
@@ -379,10 +384,10 @@ try {
   await waitFor('!!__fixture.diskCharacters["alpha.png"].data.extensions.tavernAssetClassifier.presets.items[0].updatedAt');
   const dialogUpdated = await evaluate('__fixture.diskCharacters["alpha.png"].data.extensions.tavernAssetClassifier.presets.items[0]');
   assert.equal(dialogUpdated.presetName, 'Preset One', 'update must use the preset named in the confirmation');
-  assert.deepEqual(dialogUpdated.promptOrder, await evaluate('__expectedPreset.promptOrder'));
+  assert.deepEqual(dialogUpdated.promptEntries, await evaluate('__expectedPreset.promptEntries'));
   assert.equal(dialogUpdated.id, dialogSaved.id);
   await evaluate(`__tac.applyPresetBinding(${JSON.stringify(dialogUpdated)})`);
-  assert.deepEqual(await evaluate('__fixture.orders[0]'), dialogUpdated.promptOrder);
+  assert.deepEqual(await evaluate('__fixture.orders[0]'), [{ identifier: 'extra', enabled: false }, { identifier: 'main', enabled: false }]);
 
   await evaluate('document.querySelector(".tac-binding-update").click()');
   await waitFor('!!document.querySelector("#tac-binding-modal .tac-confirm-body")');

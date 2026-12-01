@@ -142,8 +142,9 @@ try {
   await waitFor(`(async()=>{const b=await ${readNativeBindings};return b?.presets.items.some(item=>item.name==='Native dialog snapshot');})()`);
   const nativeDialogSaved = (await evaluate(readNativeBindings)).presets.items.find(item => item.name === 'Native dialog snapshot');
   assert.equal(nativeDialogSaved.presetName, await evaluate('__nativePreset.presetName'));
-  assert.deepEqual(nativeDialogSaved.promptOrder, desiredNativeOrder);
+  assert.deepEqual(nativeDialogSaved.promptEntries, await evaluate('__nativePreset.promptEntries'));
   await evaluate(`__tacNative.applyPresetBinding(${JSON.stringify(nativeDialogSaved)})`);
+  assert.deepEqual(await evaluate('__tacNative.host.promptManager.getPromptOrderForCharacter(__tacNative.host.promptManager.activeCharacter)'), desiredNativeOrder);
   await waitFor('!!document.querySelector(".tac-binding-update")');
   await evaluate(`document.querySelector('.tac-binding-update').click()`);
   await waitFor('!!document.querySelector("#tac-binding-modal .tac-confirm-body")');
@@ -151,7 +152,7 @@ try {
   await waitFor(`(async()=>{const b=await ${readNativeBindings};return !!b.presets.items.find(item=>item.id===${JSON.stringify(nativeDialogSaved.id)}).updatedAt;})()`);
   const nativeDialogUpdated = (await evaluate(readNativeBindings)).presets.items.find(item => item.id === nativeDialogSaved.id);
   assert.equal(nativeDialogUpdated.presetName, nativeDialogSaved.presetName);
-  assert.deepEqual(nativeDialogUpdated.promptOrder, desiredNativeOrder);
+  assert.deepEqual(nativeDialogUpdated.promptEntries, await evaluate('__nativePreset.promptEntries'));
   await evaluate(`__tacNative.applyPresetBinding(${JSON.stringify(nativeDialogUpdated)})`);
   assert.equal(await evaluate('document.querySelector("#settings_preset_openai").selectedOptions[0].textContent.trim()'), nativeDialogSaved.presetName);
   assert.ok(JSON.parse(await readFile(join(userRoot, 'settings.json'), 'utf8')).oai_settings.prompt_order.some(item => JSON.stringify(item.order) === JSON.stringify(desiredNativeOrder)));

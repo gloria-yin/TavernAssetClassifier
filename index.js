@@ -437,6 +437,17 @@ function getCurrentCharacterKey() {
   return character ? `${id}:${character.avatar || character.name || ''}` : '';
 }
 
+function normalizePresetPromptEntries(binding) {
+  const entries = Array.isArray(binding?.promptEntries)
+    ? binding.promptEntries
+    : (Array.isArray(binding?.promptNames) ? binding.promptNames : null);
+  if (!entries) return null;
+  return entries.filter(Boolean).map(entry => ({
+    name: normalizeTag(typeof entry === 'string' ? entry : entry.name),
+    ...(typeof entry?.enabled === 'boolean' ? { enabled: entry.enabled } : {}),
+  })).filter(entry => entry.name);
+}
+
 function normalizeCharacterBindings(bindings = {}) {
   const root = bindings && typeof bindings === 'object' ? bindings : {};
   const presets = root.presets && typeof root.presets === 'object' ? root.presets : {};
@@ -464,7 +475,7 @@ function normalizeCharacterBindings(bindings = {}) {
   const uniqueBeautifyItems = Array.from(new Map(beautifyItems.map(item => [normalizeThemeNameKey(item.themeName), item])).values());
   const requestedBeautifyStar = normalizeTag(beautify.starredId) || (legacyThemeName ? 'legacy-beautify' : '');
   return {
-    version: 6,
+    version: 7,
     presets: {
       starredId: normalizeTag(presets.starredId),
       items: Array.isArray(presets.items) ? presets.items.filter(Boolean).map(item => ({
@@ -473,6 +484,9 @@ function normalizeCharacterBindings(bindings = {}) {
         createdAt: normalizeTag(item.createdAt),
         presetName: normalizeTag(item.presetName),
         presetValue: normalizeTag(item.presetValue),
+        // Keep entry names and enabled switches only.  The current preset is
+        // the source of truth for entry content and identifiers.
+        ...(normalizePresetPromptEntries(item) === null ? {} : { promptEntries: normalizePresetPromptEntries(item) }),
         referenceOnly: item.referenceOnly === true || liveBindings,
         ...(item.referenceOnly === true || liveBindings ? {} : { promptOrder: Array.isArray(item.promptOrder) ? cloneData(item.promptOrder) : [] }),
         updatedAt: normalizeTag(item.updatedAt),
@@ -696,7 +710,7 @@ function getCharacterTransferCounts(bindings) {
 
 function getTransferredBindingSignature(type, item) {
   if (type === 'beautify') return normalizeThemeNameKey(item.themeName);
-  if (type === 'presets') return JSON.stringify([item.presetValue || item.presetName]);
+  if (type === 'presets') return JSON.stringify([item.presetValue || item.presetName, normalizePresetPromptEntries(item)]);
   if (type === 'users') return JSON.stringify([item.avatar || item.userName]);
   return JSON.stringify([item.globalBooks, item.characterBooks, item.books?.map(book => book?.name)]);
 }
@@ -2348,7 +2362,22 @@ function capturePresetBinding(name, { includePromptOrder = true } = {}) {
     presetName: normalizeTag(selected?.textContent || select?.value),
     presetValue: normalizeTag(select?.value),
   };
-  if (includePromptOrder) binding.promptOrder = getCurrentPromptOrderSnapshot();
+  if (includePromptOrder) {
+    const promptOrder = getCurrentPromptOrderSnapshot();
+    binding.promptOrder = promptOrder;
+    const manager = host.promptManager;
+    const prompts = Array.isArray(manager?.serviceSettings?.prompts) ? manager.serviceSettings.prompts : [];
+    binding.promptEntries = promptOrder.map(entry => {
+      const prompt = typeof manager?.getPromptById === 'function'
+        ? manager.getPromptById(entry?.identifier)
+        : prompts.find(item => item?.identifier === entry?.identifier);
+      return {
+        name: normalizeTag(prompt?.name || entry?.name || prompt?.identifier || entry?.identifier),
+        enabled: typeof entry?.enabled === 'boolean' ? entry.enabled : true,
+      };
+    }).filter(entry => entry.name);
+    binding.promptNames = [...new Set(binding.promptEntries.map(entry => entry.name))];
+  }
   return binding;
 }
 
@@ -2494,15 +2523,13 @@ async function savePresetBinding() {
     notify('info', '当前没有可保存的预设。');
     return;
   }
-  // Freeze the selected entry before automatic bindings can change it during
-  // the dialog.  Any legacy prompt-order field is removed before persistence.
+  // Freeze the selected preset and its entry names before automatic bindings
+  // can change them during the dialog.  Legacy prompt-order snapshots are
+  // removed before persistence.
   let snapshot;
   try {
     snapshot = capturePresetBinding(presetName);
   } catch (error) {
-    // A preset reference does not need the optional prompt-order manager.
-    // Keep the older capture API strict while allowing saving to work when
-    // that manager has not loaded yet.
     if (!/预设条目管理器尚未就绪/.test(String(error?.message || error))) throw error;
     snapshot = capturePresetBinding(presetName, { includePromptOrder: false });
   }
@@ -2653,7 +2680,7 @@ function openCharacterTransferModal(sourceAvatar, targetAvatar, fallbackName = '
   const counts = getCharacterTransferCounts(sourceBindings);
   const options = [
     { type: 'beautify', icon: 'fa-palette', label: '美化', detail: '复制已添加的美化', unit: '项' },
-    { type: 'presets', icon: 'fa-sliders', label: '预设', detail: '复制预设与条目顺序', unit: '项' },
+    { type: 'presets', icon: 'fa-sliders', label: '预设', detail: '复制预设、条目和开关', unit: '项' },
     { type: 'worldBooks', icon: 'fa-book-atlas', label: '世界书', detail: '仅复制非角色绑定世界书的引用', unit: '本' },
     { type: 'users', icon: 'fa-user', label: 'user 信息', detail: '复制 user 名称与头像绑定', unit: '项' },
   ];
@@ -2813,6 +2840,7 @@ async function applyPresetBinding(binding, { automatic = false } = {}) {
   const select = getCurrentPromptPresetSelect();
   const options = Array.from(select?.options ?? []);
   const referenceOnly = binding.referenceOnly === true || !Object.prototype.hasOwnProperty.call(binding, 'promptOrder');
+  const promptEntries = normalizePresetPromptEntries(binding);
   const presetName = normalizeTag(binding.presetName);
   // Match the stable visible preset name first.  SillyTavern can rebuild
   // numeric option values when its list changes; the value is only a fallback
@@ -2824,14 +2852,20 @@ async function applyPresetBinding(binding, { automatic = false } = {}) {
     ? options.find(option => normalizeTag(option.textContent) === presetName)
     : null;
   const matchedOption = referenceOnly
-    ? (nameMatch || valueMatch)
+    ? (nameMatch || (promptEntries?.length ? valueMatch : null))
     : (presetName ? nameMatch : valueMatch);
-  if (!matchedOption && (binding.presetName || binding.presetValue)) throw new Error(`找不到预设：${getPresetBindingDisplayName(binding)}`);
+  if (!matchedOption && (binding.presetName || binding.presetValue)) {
+    throw new Error(`找不到预设：${normalizeTag(binding.presetName) || getPresetBindingDisplayName(binding)}`);
+  }
   // Reference bindings follow the currently loaded preset.  Keep applying a
   // prompt-order snapshot only for legacy in-memory records that predate the
-  // referenceOnly marker.
+  // referenceOnly marker, while current bindings restore the named entries
+  // from the freshly loaded preset.
   const hasPromptOrder = !referenceOnly && Array.isArray(binding.promptOrder) && binding.promptOrder.length > 0;
-  if (hasPromptOrder) requirePromptOrderManager();
+  // A full prompt-order snapshot is authoritative for legacy in-memory/API
+  // callers.  Persisted character-card bindings use prompt names instead.
+  const hasPromptNames = referenceOnly && promptEntries?.length > 0;
+  if (hasPromptOrder || hasPromptNames) requirePromptOrderManager();
   const presetNeedsChange = Boolean(matchedOption && select?.value !== matchedOption.value);
   const presetNeedsRefresh = Boolean(referenceOnly && matchedOption && !presetNeedsChange);
   if (presetNeedsChange || presetNeedsRefresh) {
@@ -2841,23 +2875,61 @@ async function applyPresetBinding(binding, { automatic = false } = {}) {
 
   const manager = host.promptManager;
   const character = manager?.activeCharacter;
-  const promptOrderNeedsChange = Boolean(hasPromptOrder && !dataMatches(getCurrentPromptOrderSnapshot(), binding.promptOrder));
+  let targetPromptOrder = hasPromptOrder ? cloneData(binding.promptOrder) : null;
+  if (hasPromptNames) {
+    const currentPromptOrder = getCurrentPromptOrderSnapshot();
+    const prompts = Array.isArray(manager?.serviceSettings?.prompts) ? manager.serviceSettings.prompts : [];
+    const currentEntriesById = new Map(currentPromptOrder
+      .filter(entry => normalizeTag(entry?.identifier))
+      .map(entry => [normalizeTag(entry.identifier), entry]));
+    const entriesByName = new Map();
+    const addPromptEntry = (prompt, fallbackEntry = null) => {
+      const identifier = normalizeTag(prompt?.identifier || fallbackEntry?.identifier);
+      const entryName = normalizeTag(prompt?.name || fallbackEntry?.name || identifier);
+      if (!identifier || !entryName) return;
+      if (!entriesByName.has(entryName)) entriesByName.set(entryName, []);
+      const currentEntry = identifier ? currentEntriesById.get(identifier) : null;
+      entriesByName.get(entryName).push(currentEntry
+        ? cloneData(currentEntry)
+        : { identifier, enabled: typeof prompt?.enabled === 'boolean' ? prompt.enabled : true });
+    };
+    prompts.forEach(prompt => addPromptEntry(prompt));
+    if (!prompts.length) {
+      currentPromptOrder.forEach(entry => {
+        const prompt = typeof manager?.getPromptById === 'function' ? manager.getPromptById(entry?.identifier) : null;
+        addPromptEntry(prompt, entry);
+      });
+    }
+    const missingNames = [];
+    targetPromptOrder = promptEntries.map(promptEntry => {
+      const candidates = entriesByName.get(promptEntry.name);
+      if (!candidates?.length) {
+        missingNames.push(promptEntry.name);
+        return null;
+      }
+      const target = candidates.shift();
+      if (typeof promptEntry.enabled === 'boolean') target.enabled = promptEntry.enabled;
+      return target;
+    }).filter(Boolean);
+    if (missingNames.length) throw new Error(`找不到预设条目：${missingNames.join('、')}`);
+  }
+  const promptOrderNeedsChange = Boolean(targetPromptOrder && !dataMatches(getCurrentPromptOrderSnapshot(), targetPromptOrder));
   if (promptOrderNeedsChange) {
     requirePromptOrderManager();
     state.promptOrderSavePending = true;
     manager.removePromptOrderForCharacter(character);
-    manager.addPromptOrderForCharacter(character, cloneData(binding.promptOrder));
+    manager.addPromptOrderForCharacter(character, targetPromptOrder);
   }
-  const promptOrderNeedsSave = hasPromptOrder && state.promptOrderSavePending;
+  const promptOrderNeedsSave = Boolean(targetPromptOrder && state.promptOrderSavePending);
   if (promptOrderNeedsSave) {
     await savePromptOrderSettings(requirePromptOrderManager());
     assertCharacterContext(characterKey);
     await manager.render(false);
-    if (!dataMatches(getCurrentPromptOrderSnapshot(), binding.promptOrder)) throw new Error('未确认预设条目顺序已应用，请重新读取后重试。');
+    if (!dataMatches(getCurrentPromptOrderSnapshot(), targetPromptOrder)) throw new Error('未确认预设条目顺序已应用，请重新读取后重试。');
   }
 
   const changed = presetNeedsChange || promptOrderNeedsChange || promptOrderNeedsSave;
-  if (!automatic) notify('success', changed ? `已应用预设绑定：${binding.name}` : '当前预设和条目顺序已经一致。');
+  if (!automatic) notify('success', changed ? `已应用预设绑定：${binding.name}` : '当前预设和条目已经一致。');
   return changed;
 }
 
@@ -3518,8 +3590,12 @@ function makeBindingListItem(type, item, starredId) {
   const isStacked = type === 'presets' || type === 'worldBooks';
   row.className = `tac-binding-item${type === 'users' ? ' tac-binding-user-item' : ''}${isStacked ? ' tac-binding-stacked-item' : ''}${isStarred ? ' is-starred' : ''}`;
   const worldBookNames = Array.isArray(item.books) ? item.books.map(book => book.name) : [];
+  const promptEntries = Array.isArray(item.promptEntries) ? item.promptEntries : [];
+  const promptNames = promptEntries.length
+    ? promptEntries.map(entry => normalizeTag(entry?.name)).filter(Boolean)
+    : (Array.isArray(item.promptNames) ? item.promptNames.map(normalizeTag).filter(Boolean) : []);
   const typeLabel = type === 'presets' ? '预设' : type === 'worldBooks' ? '世界书' : 'user';
-  row.dataset.searchText = [item.name, item.presetName, item.presetValue, getUserBindingDisplayName(item), item.avatar, ...worldBookNames, typeLabel]
+  row.dataset.searchText = [item.name, item.presetName, item.presetValue, getUserBindingDisplayName(item), item.avatar, ...promptNames, ...worldBookNames, typeLabel]
     .filter(Boolean)
     .join(' ')
     .toLocaleLowerCase('zh-Hans-CN');
@@ -3546,7 +3622,7 @@ function makeBindingListItem(type, item, starredId) {
   const meta = document.createElement('div');
   meta.className = 'tac-binding-item-meta';
   if (type === 'presets') {
-    meta.textContent = getPresetBindingDisplayName(item);
+    meta.textContent = `${getPresetBindingDisplayName(item)}${promptNames.length ? ` · ${promptNames.join('、')}` : ''}`;
   } else if (type === 'worldBooks') {
     meta.textContent = `${getWorldBookBindingSummary(item)}${worldBookNames.length ? ` · ${worldBookNames.join('、')}` : ''}`;
   } else {

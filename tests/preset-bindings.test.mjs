@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 const source = await readFile(new URL('../index.js', import.meta.url), 'utf8');
 const functions = ['getCurrentPromptPresetSelect', 'getCurrentPromptPresetName', 'getCurrentPromptPresetValue',
-  'cloneData', 'capturePresetBinding', 'savePresetBinding', 'updatePresetBinding', 'applyPresetBinding'];
+  'cloneData', 'dataMatches', 'normalizePresetPromptEntries', 'savePromptOrderSettings', 'requirePromptOrderManager', 'capturePresetBinding', 'savePresetBinding', 'updatePresetBinding', 'applyPresetBinding'];
 const code = functions.map(name => source.match(new RegExp(`(?:async )?function ${name}\\([^]*?\\r?\\n\\}`))[0]).join('\n');
 
 function fixture() {
@@ -17,9 +17,17 @@ function fixture() {
     bindings: { presets: { starredId: 'existing', items: [{ id: 'existing', name: 'My binding', createdAt: 'original', presetName: 'Old' }] } },
     writes: [], select,
   };
-  const host = { main_api: 'openai', promptManager: { activeCharacter: {}, getPromptOrderForCharacter: () => f.order } };
+  const host = { main_api: 'openai', promptManager: {
+    activeCharacter: {},
+    getPromptOrderForCharacter: () => f.order,
+    getPromptById: identifier => ({ identifier, name: identifier === 'main' ? 'Main entry' : 'Extra entry' }),
+    removePromptOrderForCharacter: () => { f.order = []; },
+    addPromptOrderForCharacter: (_character, order) => { f.order = structuredClone(order); },
+    saveServiceSettings: async () => {},
+    render: async () => {},
+  } };
   const sandbox = vm.createContext({
-    host, structuredClone, Date,
+    host, structuredClone, Date, setTimeout, clearTimeout,
     document: { querySelector: selector => selector === '#settings_preset_openai' ? select : null },
     normalizeTag: value => String(value ?? '').trim(),
     makeBindingId: () => 'new-binding',
@@ -53,6 +61,8 @@ test('save keeps the preset and prompt order captured before the naming dialog',
   assert.equal(saved.name, 'Saved A');
   assert.equal(saved.presetName, 'Preset A');
   assert.equal(saved.presetValue, '0');
+  assert.deepEqual(saved.promptEntries, [{ name: 'Main entry', enabled: true }, { name: 'Extra entry', enabled: false }]);
+  assert.deepEqual(saved.promptNames, ['Main entry', 'Extra entry']);
   assert.deepEqual(saved.promptOrder, originalOrder);
 });
 
@@ -68,6 +78,8 @@ test('update keeps the preset shown in the confirmation and the binding identity
   const saved = f.bindings.presets.items[0];
   assert.equal(saved.presetName, 'Preset A');
   assert.equal(saved.presetValue, '0');
+  assert.deepEqual(saved.promptEntries, [{ name: 'Main entry', enabled: true }, { name: 'Extra entry', enabled: false }]);
+  assert.deepEqual(saved.promptNames, ['Main entry', 'Extra entry']);
   assert.deepEqual(saved.promptOrder, originalOrder);
   assert.equal(saved.id, 'existing');
   assert.equal(saved.name, 'My binding');
@@ -133,4 +145,10 @@ test('a numeric preset name is matched by its label rather than another preset i
 test('a missing numeric preset name does not select the preset with that index', async () => {
   const { sandbox } = fixture();
   await assert.rejects(sandbox.applyPresetBinding({ presetName: '0', presetValue: '1', promptOrder: [] }), /0/);
+});
+
+test('a live binding restores prompt order by entry names', async () => {
+  const { f, sandbox } = fixture();
+  await sandbox.applyPresetBinding({ presetName: 'Preset A', presetValue: '0', promptEntries: [{ name: 'Extra entry', enabled: false }, { name: 'Main entry', enabled: true }], referenceOnly: true });
+  assert.deepEqual(f.order, [{ identifier: 'extra', enabled: false }, { identifier: 'main', enabled: true }]);
 });
