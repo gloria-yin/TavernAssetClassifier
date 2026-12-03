@@ -150,6 +150,11 @@ export function createHostAdapter({ getGlobal = () => globalThis, importModule =
       if (!Array.isArray(names)) throw missing('selected_world_info');
       return names;
     },
+    reloadWorldInfoEditor(name) {
+      const context = optionalContext();
+      if (typeof context?.reloadWorldInfoEditor === 'function') return context.reloadWorldInfoEditor(name);
+      return modules.world?.reloadEditor?.(name);
+    },
   };
   for (const name of Object.keys(FUNCTION_MODULES)) {
     adapter[name] = (...args) => {

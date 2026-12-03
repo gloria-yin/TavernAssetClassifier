@@ -48,6 +48,7 @@ const state = {
   characterBindingApplyPending: false,
   promptOrderSavePending: false,
   featureMountTimer: null,
+  theaterFloatingCleanups: new Map(),
   started: false,
   starting: null,
   stylePromise: null,
@@ -91,10 +92,10 @@ function getMusicQueryNodes(selector) {
   return nodes;
 }
 
-function ensureMusicHostStyles() {
+function ensureFloatingHostStyles(documents) {
   const href = new URL('./style.css', import.meta.url).href;
-  getMusicHostDocuments().forEach(doc => {
-    if (doc.getElementById('tac-classifier-style-host')) return;
+  documents.forEach(doc => {
+    if (doc.querySelector('#tac-classifier-style, #tac-classifier-style-host')) return;
     const link = doc.createElement('link');
     link.id = 'tac-classifier-style-host';
     link.rel = 'stylesheet';
@@ -170,6 +171,477 @@ function saveSettings() {
   } catch (error) {
     console.warn('TavernAssetClassifier: failed to save settings', error);
   }
+}
+
+// 小剧场提取器使用全局扩展设置，因此切换角色或聊天时仍能读取当前聊天的全部内容。
+const THEATER_MODES = ['off', 'floating', 'magic'];
+const DEFAULT_THEATER_SETTINGS = {
+  mode: 'off',
+  rules: [],
+  fontSize: 18,
+  autoExpand: true,
+  plainText: false,
+  favorites: [],
+  deleted: [],
+};
+
+function normalizeTheaterSettings(value = {}) {
+  const source = value && typeof value === 'object' ? value : {};
+  const rules = Array.isArray(source.rules) ? source.rules.filter(Boolean).map((rule, index) => ({
+    id: String(rule.id || `theater-rule-${index + 1}`),
+    name: normalizeTag(rule.name) || `提取规则 ${index + 1}`,
+    start: normalizeTag(rule.start),
+    end: normalizeTag(rule.end),
+    regex: true,
+  })).filter(rule => rule.start && rule.end) : [];
+  const fontSize = Number(source.fontSize);
+  return {
+    mode: THEATER_MODES.includes(source.mode) ? source.mode : DEFAULT_THEATER_SETTINGS.mode,
+    rules,
+    fontSize: Number.isFinite(fontSize) ? Math.min(32, Math.max(12, Math.round(fontSize))) : DEFAULT_THEATER_SETTINGS.fontSize,
+    autoExpand: source.autoExpand !== false,
+    plainText: Boolean(source.plainText),
+    favorites: uniqueTags(source.favorites),
+    deleted: uniqueTags(source.deleted),
+  };
+}
+
+function getTheaterSettings(create = true) {
+  const settings = getSettings(create);
+  if (!settings) return normalizeTheaterSettings();
+  settings.theater = normalizeTheaterSettings(settings.theater);
+  return settings.theater;
+}
+
+function theaterEscapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function theaterHashValue(text) {
+  let hash = 2166136261;
+  for (const char of String(text || '')) { hash ^= char.charCodeAt(0); hash = Math.imul(hash, 16777619); }
+  return (hash >>> 0).toString(36);
+}
+
+function theaterHtmlEscape(value) {
+  return String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+}
+
+function theaterExpandedHtml(raw, settings) {
+  const safe = String(raw || '').replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '').replace(/ on[a-z]+\s*=\s*(["']).*?\1/gi, '');
+  return settings.autoExpand ? safe.replace(/<details\b(?![^>]*\bopen\b)/gi, '<details open') : safe;
+}
+
+function theaterMarkdownInline(value) {
+  let text = theaterHtmlEscape(value);
+  const code = [];
+  text = text.replace(/`([^`\n]+)`/g, (_, value) => { code.push(`<code>${value}</code>`); return `\u0000${code.length - 1}\u0000`; });
+  text = text.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)(?:\s+["']([^"']*)["'])?\)/g, '<img src="$2" alt="$1" title="$3">');
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)(?:\s+["']([^"']*)["'])?\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  text = text.replace(/\*\*([^*\n]+)\*\*|__([^_\n]+)__/g, (_, strongA, strongB) => `<strong>${strongA || strongB}</strong>`);
+  text = text.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  text = text.replace(/\*([^*\n]+)\*|_([^_\n]+)_/g, (_, italicA, italicB) => `<em>${italicA || italicB}</em>`);
+  return text.replace(/\u0000(\d+)\u0000/g, (_, index) => code[Number(index)]);
+}
+
+function theaterMarkdownHtml(markdown) {
+  const showdownCtor = globalThis.showdown?.Converter || (() => {
+    try { return window.parent?.showdown?.Converter; } catch (_) { return null; }
+  })();
+  if (showdownCtor) {
+    try {
+      const converter = new showdownCtor({ tables: true, simpleLineBreaks: true, strikethrough: true, ghCodeBlocks: true, openLinksInNewWindow: true });
+      return converter.makeHtml(String(markdown || ''))
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+        .replace(/\s+on[a-z]+\s*=\s*(["']).*?\1/gi, '');
+    } catch (error) { console.warn('TavernAssetClassifier: Markdown 渲染失败，使用兼容渲染器', error); }
+  }
+  const lines = String(markdown || '').replace(/\r/g, '').split('\n');
+  const output = [];
+  let paragraph = [];
+  let listType = '';
+  let inCode = false;
+  let codeLines = [];
+  const flushParagraph = () => { if (paragraph.length) { output.push(`<p>${theaterMarkdownInline(paragraph.join('\n')).replace(/\n/g, '<br>')}</p>`); paragraph = []; } };
+  const closeList = () => { if (listType) { output.push(`</${listType}>`); listType = ''; } };
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) { if (inCode) { output.push(`<pre><code>${theaterHtmlEscape(codeLines.join('\n'))}</code></pre>`); codeLines = []; } inCode = !inCode; continue; }
+    if (inCode) { codeLines.push(line); continue; }
+    const heading = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*\s*$/);
+    const unordered = line.match(/^\s*[-*+]\s+(.+)$/);
+    const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
+    if (heading) { flushParagraph(); closeList(); const level = heading[1].length; output.push(`<h${level}>${theaterMarkdownInline(heading[2])}</h${level}>`); continue; }
+    if (unordered || ordered) { flushParagraph(); const nextType = unordered ? 'ul' : 'ol'; if (listType !== nextType) { closeList(); output.push(`<${nextType}>`); listType = nextType; } output.push(`<li>${theaterMarkdownInline((unordered || ordered)[1])}</li>`); continue; }
+    if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) { flushParagraph(); closeList(); output.push('<hr>'); continue; }
+    if (/^\s*>/.test(line)) { flushParagraph(); closeList(); output.push(`<blockquote>${theaterMarkdownInline(line.replace(/^\s*>\s?/, ''))}</blockquote>`); continue; }
+    if (!line.trim()) { flushParagraph(); closeList(); continue; }
+    paragraph.push(line);
+  }
+  if (inCode) output.push(`<pre><code>${theaterHtmlEscape(codeLines.join('\n'))}</code></pre>`);
+  flushParagraph(); closeList();
+  return output.join('');
+}
+
+function theaterRenderContent(raw, settings) {
+  const safe = theaterExpandedHtml(raw, settings);
+  const wrapper = safe.match(/^(\s*<(small_theater|小剧场|theater)\b[^>]*>)([\s\S]*?)(<\/\2>\s*)$/i);
+  if (wrapper && !/<(?:details|div|p|h[1-6]|ul|ol|table|img|br)\b/i.test(wrapper[3])) {
+    return `${wrapper[1]}${theaterMarkdownHtml(wrapper[3])}${wrapper[4]}`;
+  }
+  const details = safe.match(/^(\s*<details\b[^>]*>\s*<summary\b[^>]*>[\s\S]*?<\/summary>)([\s\S]*?)(<\/details>\s*)$/i);
+  if (details && !/<(?:details|div|p|h[1-6]|ul|ol|table|img|br)\b/i.test(details[2])) {
+    return `${details[1]}${theaterMarkdownHtml(details[2])}${details[3]}`;
+  }
+  if (!/<[a-z][\s\S]*>/i.test(safe)) return theaterMarkdownHtml(safe);
+  return safe;
+}
+
+function theaterPlainText(text) {
+  const source = String(text || '')
+    .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const template = document.createElement('template');
+  template.innerHTML = source;
+  template.content.querySelectorAll('br').forEach(node => node.replaceWith('\n'));
+  template.content.querySelectorAll('address,article,aside,blockquote,details,div,figure,h1,h2,h3,h4,h5,h6,li,main,ol,p,pre,section,summary,table,td,th,tr,ul').forEach(node => {
+    node.prepend('\n'); node.append('\n');
+  });
+  return template.content.textContent.replace(/\u00a0/g, ' ').replace(/[^\S\r\n]+/g, ' ')
+    .split(/\r?\n/).map(line => line.trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function theaterTitleFromRaw(raw, fallback = '未命名小剧场') {
+  const clean = String(raw || '').replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+  const summary = clean.match(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i)?.[1] || '';
+  const strip = value => theaterPlainText(value).replace(/^[#*\s]+|[*\s]+$/g, '').replace(/^[【「《]|[】」》]$/g, '').replace(/^小剧场\s*[·:：|｜—-]\s*/i, '').replace(/^【[^】]{0,10}剧场】\s*[·:：|｜—-]\s*/i, '').trim();
+  const isGeneric = value => !value || /^(?:点击|展开|查看|收起|阅读|继续|小剧场合集|番外库|番外集|小剧场|剧场|番外|随机小剧场)$/i.test(value);
+  let title = strip(summary);
+  if (!isGeneric(title)) return title.slice(0, 160);
+  title = strip(clean.match(/<(?:small_theater|小剧场|theater|details)\b[^>]*(?:title|name)=["']([^"']+)["'][^>]*>/i)?.[1] || '');
+  if (!isGeneric(title)) return title.slice(0, 160);
+  title = strip(clean.match(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i)?.[1] || clean.match(/^\s*#{1,6}\s+(.+)$/m)?.[1] || '');
+  if (!isGeneric(title) && !/^(场景|时间|地点|人物)[：:]/.test(title)) return title.slice(0, 160);
+  const labelled = clean.match(/(?:^|\n)\s*(?:标题|小剧场标题)[：:]\s*([^\n]{2,100})/m)?.[1];
+  title = strip(labelled || '');
+  return (!isGeneric(title) ? title : fallback).slice(0, 160);
+}
+
+function theaterAutoParts(text) {
+  const source = String(text || '').replace(/<!--[\s\S]*?-->/g, '');
+  const parts = [];
+  const tagPattern = /<(small_theater|小剧场|theater)\b[^>]*>[\s\S]*?<\/\1>/giu;
+  for (const match of source.matchAll(tagPattern)) parts.push({ raw: match[0], index: match.index });
+  const detailsPattern = /<details\b[^>]*>[\s\S]*?<\/details>/gi;
+  for (const match of source.matchAll(detailsPattern)) {
+    const summary = match[0].match(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i)?.[1] || '';
+    if (/剧场|番外|theater/i.test(theaterPlainText(summary))) parts.push({ raw: match[0], index: match.index });
+  }
+  return parts.sort((a, b) => a.index - b.index);
+}
+
+function extractTheaterParts(text, settings = getTheaterSettings(false)) {
+  const source = String(text || '');
+  const rules = Array.isArray(settings.rules) ? settings.rules : [];
+  const parts = [];
+  if (rules.length) rules.forEach(rule => {
+    try {
+      const start = new RegExp(rule.start, 'gi');
+      const end = new RegExp(rule.end, 'gi');
+      let open;
+      while ((open = start.exec(source))) {
+        if (!open[0].length) { start.lastIndex += 1; continue; }
+        end.lastIndex = start.lastIndex;
+        const close = end.exec(source);
+        if (!close) break;
+        if (!close[0].length) { end.lastIndex += 1; continue; }
+        const raw = source.slice(open.index, close.index + close[0].length);
+        parts.push({ raw, index: open.index, ruleId: rule.id });
+        start.lastIndex = close.index + close[0].length;
+      }
+    } catch (error) { console.warn('TavernAssetClassifier: invalid theater rule', rule, error); }
+  });
+  // 只按用户保存的规则提取；没有规则时不自动识别 HTML 容器。
+  if (!rules.length) return [];
+  const seen = new Set();
+  return parts.sort((a, b) => a.index - b.index).filter(part => {
+    const key = `${part.index}:${part.raw}`;
+    if (seen.has(key)) return false;
+    seen.add(key); return true;
+  }).map((part, index) => ({
+    ...part,
+    ordinal: index,
+    title: theaterTitleFromRaw(part.raw, `小剧场 ${index + 1}`),
+    plain: theaterPlainText(part.raw),
+    id: `theater-${theaterHashValue(`${part.index}:${part.raw}`)}`,
+  })).filter(part => part.plain.length > 1);
+}
+
+function theaterChatMessages() {
+  const context = getContext() || {};
+  const chat = Array.isArray(context.chat) ? context.chat : (Array.isArray(globalThis.chat) ? globalThis.chat : []);
+  return chat.map((message, index) => ({
+    index,
+    message,
+    text: String(message?.mes ?? message?.message ?? message?.content ?? message?.text ?? ''),
+    name: normalizeTag(message?.name) || (message?.is_user ? '我' : '角色'),
+  })).filter(item => item.text);
+}
+
+function collectTheaters() {
+  const settings = getTheaterSettings(false);
+  const deleted = new Set(settings.deleted);
+  return theaterChatMessages().flatMap(item => extractTheaterParts(item.text, settings).map(part => ({
+    ...part,
+    id: `${part.id}-${item.index}`,
+    messageIndex: item.index,
+    messageName: item.name,
+  }))).filter(entry => !deleted.has(entry.id));
+}
+
+function theaterHostDocuments() {
+  const docs = [];
+  try { if (window.parent && window.parent !== window && window.parent.document?.body) docs.push(window.parent.document); } catch (_) {}
+  if (document.body && !docs.includes(document)) docs.push(document);
+  return docs;
+}
+
+function closeTheaterExplorer() {
+  theaterHostDocuments().forEach(doc => {
+    doc.querySelector('#tac-theater-overlay')?.remove();
+    doc.body?.classList.remove('tac-theater-open');
+  });
+}
+
+function requestTheaterDeleteConfirmation(title) {
+  const doc = theaterHostDocuments()[0] || document;
+  return new Promise(resolve => {
+    const overlay = doc.createElement('div');
+    overlay.className = 'tac-theater-settings-overlay tac-theater-delete-overlay';
+    overlay.innerHTML = `<div class="tac-theater-settings-card tac-theater-delete-card"><header><h2>删除小剧场</h2><button type="button" class="menu_button" data-theater-delete-cancel>×</button></header><div class="tac-theater-settings-body"><p class="tac-theater-help"></p></div><footer><button type="button" class="menu_button" data-theater-delete-cancel>取消</button><button type="button" class="menu_button danger_button" data-theater-delete-confirm>确认删除</button></footer></div>`;
+    overlay.querySelector('.tac-theater-help').textContent = `确定从小剧场提取结果中删除“${title}”吗？原聊天内容不会被删除。`;
+    const close = value => { overlay.remove(); resolve(value); };
+    overlay.querySelectorAll('[data-theater-delete-cancel]').forEach(button => button.addEventListener('click', () => close(false)));
+    overlay.querySelector('[data-theater-delete-confirm]').addEventListener('click', () => close(true));
+    doc.documentElement.append(overlay);
+  });
+}
+
+function theaterOverlayHtml(entries, selectedId = '', view = 'all') {
+  const settings = getTheaterSettings(false);
+  const favoriteSet = new Set(settings.favorites);
+  const selected = entries.find(entry => entry.id === selectedId);
+  const shownEntries = view === 'favorites' ? entries.filter(entry => favoriteSet.has(entry.id)) : entries;
+  const cards = shownEntries.map(entry => `<div class="tac-theater-card${favoriteSet.has(entry.id) ? ' is-favorite' : ''}"><button type="button" class="tac-theater-card-open" data-theater-open="${entry.id}"><span>${theaterHtmlEscape(entry.title)}</span><small>第 ${entry.messageIndex + 1} 条 · ${theaterHtmlEscape(entry.messageName)}</small></button><button type="button" class="tac-theater-card-favorite${favoriteSet.has(entry.id) ? ' active' : ''}" data-theater-card-favorite="${entry.id}" title="${favoriteSet.has(entry.id) ? '取消收藏' : '收藏'}"><i class="fa-solid fa-star"></i></button></div>`).join('');
+  const libraryTitle = view === 'favorites' ? '收藏的小剧场' : '全部小剧场';
+  const libraryDescription = view === 'favorites' ? '当前聊天中已收藏的小剧场' : '只按设置中填写的正则规则提取';
+  const toggleLabel = view === 'favorites' ? '全部小剧场' : '收藏';
+  const emptyText = view === 'favorites' ? '当前还没有收藏的小剧场。' : '当前聊天没有匹配已保存正则规则的小剧场。';
+  return `<div class="tac-theater-window" role="dialog" aria-modal="true" aria-label="小剧场提取器"><header class="tac-theater-header"><div><span class="tac-theater-kicker">TAVERN THEATER</span><h2>小剧场提取器</h2><small>${entries.length} 篇 · ${entries.filter(entry => favoriteSet.has(entry.id)).length} 篇收藏</small></div><div class="tac-theater-actions"><button type="button" class="menu_button" data-theater-settings title="设置"><i class="fa-solid fa-gear"></i></button><button type="button" class="menu_button" data-theater-close title="关闭"><i class="fa-solid fa-xmark"></i></button></div></header><main class="tac-theater-main">${selected ? `<article class="tac-theater-detail"><div class="tac-theater-detail-top"><button type="button" class="menu_button" data-theater-back>${libraryTitle}</button><div class="tac-theater-detail-actions"><button type="button" class="menu_button tac-theater-favorite${favoriteSet.has(selected.id) ? ' active' : ''}" data-theater-favorite="${selected.id}"><i class="fa-solid fa-star"></i> ${favoriteSet.has(selected.id) ? '取消收藏' : '收藏'}</button><button type="button" class="menu_button tac-theater-delete" data-theater-delete="${selected.id}"><i class="fa-solid fa-trash"></i> 删除</button></div></div><h1>${theaterHtmlEscape(selected.title)}</h1><small class="tac-theater-meta">第 ${selected.messageIndex + 1} 条消息 · ${theaterHtmlEscape(selected.messageName)}</small><div class="tac-theater-content${settings.autoExpand ? ' is-expanded' : ''}" style="--tac-theater-font-size:${settings.fontSize}px">${settings.plainText ? `<pre>${theaterHtmlEscape(selected.plain)}</pre>` : theaterRenderContent(selected.raw, settings)}</div>${settings.autoExpand ? '' : '<button type="button" class="menu_button tac-theater-expand" data-theater-expand>展开内容</button>'}<nav class="tac-theater-nav"><button type="button" class="menu_button" data-theater-prev="${entries[Math.max(0, entries.indexOf(selected) - 1)]?.id || ''}">← 上一篇</button><button type="button" class="menu_button" data-theater-next="${entries[Math.min(entries.length - 1, entries.indexOf(selected) + 1)]?.id || ''}">下一篇 →</button></nav></article>` : `<div class="tac-theater-library"><div class="tac-theater-library-head"><div><div class="tac-theater-library-title-row"><h1>${libraryTitle}</h1><button type="button" class="menu_button tac-theater-view-toggle" data-theater-view-toggle><i class="fa-solid fa-star"></i> ${toggleLabel}</button></div><p>${libraryDescription}</p></div><input type="search" data-theater-search placeholder="搜索名称或消息"></div><section class="tac-theater-section"><div class="tac-theater-grid">${cards || `<div class="tac-theater-empty">${emptyText}</div>`}</div></section></div>`}</main></div>`;
+}
+
+function openTheaterExplorer(selectedId = '', view = 'all') {
+  const entries = collectTheaters();
+  ensureFloatingHostStyles(theaterHostDocuments());
+  const doc = theaterHostDocuments()[0] || document;
+  doc.querySelector('#tac-theater-overlay')?.remove();
+  const overlay = doc.createElement('div');
+  overlay.id = 'tac-theater-overlay';
+  overlay.className = 'tac-theater-overlay';
+  overlay.dataset.theaterView = view === 'favorites' ? 'favorites' : 'all';
+  overlay.innerHTML = theaterOverlayHtml(entries, selectedId, overlay.dataset.theaterView);
+  doc.documentElement.append(overlay);
+  doc.body.classList.add('tac-theater-open');
+  const rerender = (id, nextView = overlay.dataset.theaterView || 'all') => {
+    overlay.dataset.theaterView = nextView === 'favorites' ? 'favorites' : 'all';
+    overlay.innerHTML = theaterOverlayHtml(collectTheaters(), id, overlay.dataset.theaterView);
+    bind();
+  };
+  const bind = () => {
+    overlay.querySelector('[data-theater-close]')?.addEventListener('click', closeTheaterExplorer);
+    overlay.querySelector('[data-theater-settings]')?.addEventListener('click', openTheaterSettingsModal);
+    overlay.querySelector('[data-theater-back]')?.addEventListener('click', () => rerender(''));
+    overlay.querySelector('[data-theater-view-toggle]')?.addEventListener('click', () => {
+      rerender('', overlay.dataset.theaterView === 'favorites' ? 'all' : 'favorites');
+    });
+    overlay.querySelector('[data-theater-expand]')?.addEventListener('click', event => { overlay.querySelector('.tac-theater-content')?.classList.add('is-expanded'); event.currentTarget.remove(); });
+    overlay.querySelectorAll('[data-theater-open]').forEach(button => button.addEventListener('click', () => rerender(button.dataset.theaterOpen)));
+    overlay.querySelectorAll('[data-theater-card-favorite]').forEach(button => button.addEventListener('click', event => {
+      event.stopPropagation();
+      const settings = getTheaterSettings();
+      const id = button.dataset.theaterCardFavorite;
+      settings.favorites = settings.favorites.includes(id) ? settings.favorites.filter(value => value !== id) : [...settings.favorites, id];
+      saveSettings();
+      rerender('', overlay.dataset.theaterView || 'all');
+    }));
+    overlay.querySelector('[data-theater-favorite]')?.addEventListener('click', () => {
+      const settings = getTheaterSettings(); const id = overlay.querySelector('[data-theater-favorite]').dataset.theaterFavorite;
+      settings.favorites = settings.favorites.includes(id) ? settings.favorites.filter(value => value !== id) : [...settings.favorites, id]; saveSettings(); rerender(id);
+    });
+    overlay.querySelector('[data-theater-delete]')?.addEventListener('click', async () => {
+      const button = overlay.querySelector('[data-theater-delete]');
+      const id = button?.dataset.theaterDelete;
+      const entry = collectTheaters().find(item => item.id === id);
+      if (!id || !entry) return;
+      const confirmed = await requestTheaterDeleteConfirmation(entry.title);
+      if (!confirmed) return;
+      const settings = getTheaterSettings();
+      settings.deleted = uniqueTags([...settings.deleted, id]);
+      saveSettings();
+      rerender('');
+    });
+    ['prev', 'next'].forEach(direction => overlay.querySelector(`[data-theater-${direction}]`)?.addEventListener('click', event => { if (event.currentTarget.dataset[`theater${direction[0].toUpperCase()}${direction.slice(1)}`]) rerender(event.currentTarget.dataset[`theater${direction[0].toUpperCase()}${direction.slice(1)}`]); }));
+    overlay.querySelector('[data-theater-search]')?.addEventListener('input', event => {
+      const value = event.target.value.toLowerCase(); overlay.querySelectorAll('[data-theater-open]').forEach(button => { button.hidden = !button.textContent.toLowerCase().includes(value); });
+    });
+  };
+  bind();
+}
+
+function openTheaterSettingsModal() {
+  const doc = theaterHostDocuments()[0] || document;
+  const existing = doc.querySelector('#tac-theater-settings-modal'); existing?.remove();
+  const settings = getTheaterSettings(false);
+  const overlay = doc.createElement('div'); overlay.id = 'tac-theater-settings-modal'; overlay.className = 'tac-theater-settings-overlay';
+  const row = rule => `<div class="tac-theater-rule" data-theater-rule><input class="text_pole" data-rule-name value="${theaterHtmlEscape(rule.name)}"><input class="text_pole" data-rule-start value="${theaterHtmlEscape(rule.start)}" placeholder="开始正则"><input class="text_pole" data-rule-end value="${theaterHtmlEscape(rule.end)}" placeholder="结束正则"><button type="button" class="menu_button" data-rule-remove>×</button></div>`;
+  overlay.innerHTML = `<div class="tac-theater-settings-card"><header><h2>小剧场提取设置</h2><button type="button" class="menu_button" data-settings-cancel>×</button></header><div class="tac-theater-settings-body"><p class="tac-theater-help">只会提取你在这里填写的开始和结束正则；没有规则时不会自动扫描聊天内容。开始和结束正则都需要能在同一条消息中匹配。</p><div class="tac-theater-rule-head"><b>提取模块</b><button type="button" class="menu_button" data-rule-add><i class="fa-solid fa-plus"></i> 添加提取</button></div><div data-rule-list>${settings.rules.map(row).join('')}</div><label class="tac-theater-setting-line">字体大小 <input type="range" min="12" max="32" value="${settings.fontSize}" data-setting-font><output data-font-output>${settings.fontSize}px</output></label><label class="tac-theater-setting-line"><span>自动展开内容</span><input type="checkbox" data-setting-expand ${settings.autoExpand ? 'checked' : ''}></label><label class="tac-theater-setting-line"><span>转化成纯文字</span><input type="checkbox" data-setting-plain ${settings.plainText ? 'checked' : ''}></label></div><footer><button type="button" class="menu_button" data-settings-cancel>取消</button><button type="button" class="menu_button" data-settings-save>保存设置</button></footer></div>`;
+  doc.documentElement.append(overlay);
+  const list = overlay.querySelector('[data-rule-list]');
+  const bindRows = () => overlay.querySelectorAll('[data-rule-remove]').forEach(button => button.onclick = () => button.closest('[data-theater-rule]')?.remove());
+  bindRows();
+  overlay.querySelector('[data-rule-add]').onclick = () => { list.insertAdjacentHTML('beforeend', row({name:`提取规则 ${list.children.length + 1}`, start:'<small_theater>', end:'</small_theater>', regex:true})); bindRows(); };
+  overlay.querySelector('[data-setting-font]').oninput = event => { overlay.querySelector('[data-font-output]').textContent = `${event.target.value}px`; };
+  const close = () => overlay.remove(); overlay.querySelectorAll('[data-settings-cancel]').forEach(button => button.onclick = close);
+  overlay.querySelector('[data-settings-save]').onclick = () => {
+    const next = getTheaterSettings(); next.rules = [...overlay.querySelectorAll('[data-theater-rule]')].map((item, index) => ({ id: item.dataset.ruleId || `theater-rule-${index + 1}`, name: item.querySelector('[data-rule-name]').value.trim() || `提取规则 ${index + 1}`, start: item.querySelector('[data-rule-start]').value.trim(), end: item.querySelector('[data-rule-end]').value.trim(), regex: true })).filter(rule => rule.start && rule.end); next.fontSize = Number(overlay.querySelector('[data-setting-font]').value); next.autoExpand = overlay.querySelector('[data-setting-expand]').checked; next.plainText = overlay.querySelector('[data-setting-plain]').checked; saveSettings(); close(); openTheaterExplorer(); renderTheaterModule();
+  };
+}
+
+function makeTheaterFloatingDraggable(button, doc) {
+  const view = doc.defaultView || window;
+  const storageKey = 'tac-theater-floating-position';
+  const bounds = () => {
+    const viewport = view.visualViewport;
+    const left = (viewport?.offsetLeft || 0) + 4;
+    const top = (viewport?.offsetTop || 0) + 4;
+    return {
+      left, top,
+      right: Math.max(left, left + (viewport?.width || view.innerWidth) - button.offsetWidth - 8),
+      bottom: Math.max(top, top + (viewport?.height || view.innerHeight) - button.offsetHeight - 8),
+    };
+  };
+  const place = (left, top) => {
+    const limit = bounds();
+    button.style.left = `${Math.max(limit.left, Math.min(left, limit.right))}px`;
+    button.style.top = `${Math.max(limit.top, Math.min(top, limit.bottom))}px`;
+    button.style.right = 'auto'; button.style.bottom = 'auto';
+  };
+  const keepVisible = () => {
+    if (view.getComputedStyle(button).position !== 'fixed') return;
+    const rect = button.getBoundingClientRect();
+    place(rect.left, rect.top);
+  };
+  try {
+    const saved = JSON.parse(view.localStorage?.getItem(storageKey) || 'null');
+    if (Number.isFinite(saved?.left) && Number.isFinite(saved?.top)) {
+      place(saved.left, saved.top);
+    }
+  } catch (_) {}
+  // 手机旋转、键盘和地址栏改变可见区域时，把按钮移回屏幕内。
+  view.addEventListener('resize', keepVisible);
+  view.visualViewport?.addEventListener('resize', keepVisible);
+  view.visualViewport?.addEventListener('scroll', keepVisible);
+  const frame = view.requestAnimationFrame(keepVisible);
+  const styleLink = doc.querySelector('#tac-classifier-style, #tac-classifier-style-host');
+  styleLink?.addEventListener('load', keepVisible);
+  state.theaterFloatingCleanups.set(doc, () => {
+    view.cancelAnimationFrame(frame);
+    view.removeEventListener('resize', keepVisible);
+    view.visualViewport?.removeEventListener('resize', keepVisible);
+    view.visualViewport?.removeEventListener('scroll', keepVisible);
+    styleLink?.removeEventListener('load', keepVisible);
+  });
+  let pointerId = null, startX = 0, startY = 0, startLeft = 0, startTop = 0, moved = false;
+  button.addEventListener('pointerdown', event => {
+    pointerId = event.pointerId; moved = false; startX = event.clientX; startY = event.clientY;
+    const rect = button.getBoundingClientRect(); startLeft = rect.left; startTop = rect.top;
+    button.setPointerCapture?.(pointerId);
+  });
+  button.addEventListener('pointermove', event => {
+    if (pointerId !== event.pointerId) return;
+    const dx = event.clientX - startX, dy = event.clientY - startY;
+    if (!moved && Math.hypot(dx, dy) < 5) return;
+    moved = true;
+    place(startLeft + dx, startTop + dy);
+  });
+  button.addEventListener('pointerup', event => {
+    if (pointerId !== event.pointerId) return;
+    pointerId = null; button.releasePointerCapture?.(event.pointerId);
+    if (moved) {
+      button.dataset.theaterDragged = '1';
+      try { view.localStorage?.setItem(storageKey, JSON.stringify({ left: button.offsetLeft, top: button.offsetTop })); } catch (_) {}
+      view.setTimeout(() => delete button.dataset.theaterDragged, 0);
+    }
+  });
+  button.addEventListener('click', event => {
+    if (button.dataset.theaterDragged === '1') { event.preventDefault(); event.stopPropagation(); return; }
+    openTheaterExplorer();
+  });
+}
+
+function removeTheaterFloatingLauncher(doc) {
+  state.theaterFloatingCleanups.get(doc)?.();
+  state.theaterFloatingCleanups.delete(doc);
+  doc.querySelector('#tac-theater-floating-launcher')?.remove();
+}
+
+function mountTheaterLaunchers() {
+  const documents = theaterHostDocuments();
+  ensureFloatingHostStyles(documents);
+  documents.forEach(doc => {
+    const settings = getTheaterSettings(false);
+    if (settings.mode === 'floating') {
+      doc.querySelector('#tac-theater-magic-item')?.closest('.extension_container')?.remove();
+      if (doc.querySelector('#tac-theater-floating-launcher')) return;
+      removeTheaterFloatingLauncher(doc);
+      const button = doc.createElement('button');
+      button.id = 'tac-theater-floating-launcher';
+      button.className = 'tac-theater-floating-launcher';
+      button.type = 'button';
+      button.title = '打开小剧场提取器';
+      button.setAttribute('aria-label', '打开小剧场提取器');
+      button.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5.5C9.5 3.5 5 3 2 4.5v15c3-1.5 7.5-1 10 1 2.5-2 7-2.5 10-1v-15c-3-1.5-7.5-1-10 1Z"/><path d="M12 5.5v15"/></svg>';
+      // 避开手机主题对 body 的变换与裁剪，直接固定在宿主视口上。
+      doc.documentElement.append(button);
+      makeTheaterFloatingDraggable(button, doc);
+    } else if (settings.mode === 'magic') {
+      removeTheaterFloatingLauncher(doc);
+      if (doc.querySelector('#tac-theater-magic-item')) return;
+      const menu = ['#extensionsMenu','#extensionMenuItems','.extensions_block','#extension_settings','#extensionsMenuList'].map(selector => doc.querySelector(selector)).find(Boolean);
+      if (menu) {
+        const wrap = doc.createElement('div');
+        wrap.className = 'extension_container interactable';
+        wrap.innerHTML = '<div class="list-group-item flex-container flexGap5 interactable" id="tac-theater-magic-item" title="小剧场提取器"><div class="fa-fw fa-solid fa-wand-magic-sparkles extensionsMenuExtensionButton"></div><span>小剧场提取器</span></div>';
+        wrap.querySelector('#tac-theater-magic-item').onclick = event => {
+          event.preventDefault();
+          // 让点击冒泡到酒馆的 html 处理器，由宿主关闭魔法棒菜单并同步开关状态。
+          openTheaterExplorer();
+        };
+        menu.append(wrap);
+      }
+    } else {
+      removeTheaterFloatingLauncher(doc);
+      doc.querySelector('#tac-theater-magic-item')?.closest('.extension_container')?.remove();
+    }
+  });
+}
+
+function renderTheaterModule() {
+  const current = getTheaterSettings(false);
+  const section = document.createElement('section'); section.className = 'tac-binding-module tac-theater-module'; section.dataset.searchText = '小剧场 theater 提取 番外';
+  section.innerHTML = `<div class="tac-binding-module-head"><div><strong><i class="fa-solid fa-wand-magic-sparkles"></i> 小剧场提取</strong><small>自动整理当前酒馆聊天中的全部小剧场</small></div><button type="button" class="menu_button" data-theater-module-settings title="打开全部设置"><i class="fa-solid fa-gear"></i></button></div><div class="tac-theater-mode-row"><label>进入方式<select class="text_pole" data-theater-mode><option value="off">不开启</option><option value="floating">悬浮窗开启</option><option value="magic">魔法棒开启</option></select></label><button type="button" class="menu_button" data-theater-open>打开提取器</button></div><small class="tac-binding-hint">设置中可添加多个提取模块、调整字体大小、自动展开和纯文字显示。</small>`;
+  section.querySelector('[data-theater-mode]').value = current.mode; section.querySelector('[data-theater-mode]').onchange = event => { const next = getTheaterSettings(); next.mode = event.target.value; saveSettings(); mountTheaterLaunchers(); };
+  section.querySelector('[data-theater-module-settings]').onclick = openTheaterSettingsModal; section.querySelector('[data-theater-open]').onclick = () => openTheaterExplorer();
+  return section;
 }
 
 function normalizeTag(value) {
@@ -448,6 +920,60 @@ function normalizePresetPromptEntries(binding) {
   })).filter(entry => entry.name);
 }
 
+function normalizeWorldBookEntryStates(book) {
+  if (!Array.isArray(book?.entryStates)) return null;
+  return book.entryStates.filter(entry => entry && typeof entry.enabled === 'boolean').map(entry => ({
+    uid: normalizeTag(entry.uid),
+    name: normalizeTag(entry.name),
+    enabled: entry.enabled,
+  })).filter(entry => entry.uid || entry.name);
+}
+
+function normalizeWorldBookReference(book) {
+  const entryStates = normalizeWorldBookEntryStates(book);
+  return {
+    name: normalizeTag(book.name),
+    ...(entryStates === null ? {} : { entryStates }),
+  };
+}
+
+function captureWorldBookEntryStates(data) {
+  return Object.entries(data.entries).filter(([, entry]) => entry && typeof entry === 'object').map(([uid, entry]) => ({
+    uid: String(entry.uid ?? uid),
+    name: normalizeTag(entry.comment || entry.name),
+    enabled: !entry.disable,
+  }));
+}
+
+function patchWorldBookEntryStates(data, entryStates) {
+  const updated = cloneData(data);
+  const entries = Object.entries(updated.entries || {}).filter(([, entry]) => entry && typeof entry === 'object')
+    .map(([uid, entry]) => ({ uid: String(entry.uid ?? uid), name: normalizeTag(entry.comment || entry.name), entry }));
+  const used = new Set();
+  let changed = false;
+  for (const saved of entryStates) {
+    const available = entries.filter(entry => !used.has(entry));
+    // 优先核对标识和名称；重新导入编号改变时按名称找，重命名时回退到标识。
+    const target = available.find(entry => saved.uid && entry.uid === saved.uid && (!saved.name || entry.name === saved.name))
+      || available.find(entry => saved.name && entry.name === saved.name)
+      || available.find(entry => saved.uid && entry.uid === saved.uid);
+    if (!target) continue;
+    used.add(target);
+    if (Boolean(target.entry.disable) !== !saved.enabled) {
+      target.entry.disable = !saved.enabled;
+      changed = true;
+    }
+    const original = Array.isArray(updated.originalData?.entries)
+      ? updated.originalData.entries.find(entry => String(entry.uid) === target.uid)
+      : null;
+    if (original && original.enabled !== saved.enabled) {
+      original.enabled = saved.enabled;
+      changed = true;
+    }
+  }
+  return { data: updated, changed, matched: used.size };
+}
+
 function normalizeCharacterBindings(bindings = {}) {
   const root = bindings && typeof bindings === 'object' ? bindings : {};
   const presets = root.presets && typeof root.presets === 'object' ? root.presets : {};
@@ -475,7 +1001,7 @@ function normalizeCharacterBindings(bindings = {}) {
   const uniqueBeautifyItems = Array.from(new Map(beautifyItems.map(item => [normalizeThemeNameKey(item.themeName), item])).values());
   const requestedBeautifyStar = normalizeTag(beautify.starredId) || (legacyThemeName ? 'legacy-beautify' : '');
   return {
-    version: 7,
+    version: 8,
     presets: {
       starredId: normalizeTag(presets.starredId),
       items: Array.isArray(presets.items) ? presets.items.filter(Boolean).map(item => ({
@@ -519,7 +1045,7 @@ function normalizeCharacterBindings(bindings = {}) {
       items: Array.isArray(worldBooks.items) ? worldBooks.items.filter(Boolean).map(item => {
         const referenceOnly = item.referenceOnly === true || liveBindings;
         const books = Array.isArray(item.books) ? item.books.filter(book => book && normalizeTag(book.name)).map(book => ({
-          name: normalizeTag(book.name),
+          ...normalizeWorldBookReference(book),
           ...(referenceOnly ? {} : { data: book.data && typeof book.data === 'object' ? cloneData(book.data) : { entries: {} } }),
         })) : [];
         const hasScopedSelection = Array.isArray(item.globalBooks) || item.characterBooks;
@@ -567,7 +1093,7 @@ async function saveCurrentCharacterBindings(bindings) {
   });
   normalized.worldBooks.items.forEach(item => {
     item.referenceOnly = true;
-    item.books = item.books.map(book => ({ name: book.name }));
+    item.books = item.books.map(normalizeWorldBookReference);
   });
   try {
     await writeVerifiedExtensionField(id, EXTENSION_KEY, normalized);
@@ -684,7 +1210,7 @@ function getTransferableWorldBookBinding(item) {
   ]);
   const books = knownBookNames
     .filter(name => globalBookNames.has(name))
-    .map(name => ({ name }));
+    .map(name => normalizeWorldBookReference(item.books?.find(book => book.name === name) || { name }));
   if (!books.length) return null;
   return {
     ...cloneData(item),
@@ -712,7 +1238,7 @@ function getTransferredBindingSignature(type, item) {
   if (type === 'beautify') return normalizeThemeNameKey(item.themeName);
   if (type === 'presets') return JSON.stringify([item.presetValue || item.presetName, normalizePresetPromptEntries(item)]);
   if (type === 'users') return JSON.stringify([item.avatar || item.userName]);
-  return JSON.stringify([item.globalBooks, item.characterBooks, item.books?.map(book => book?.name)]);
+  return JSON.stringify([item.globalBooks, item.characterBooks, item.books?.map(normalizeWorldBookReference)]);
 }
 
 function mergeTransferredBindingBucket(type, sourceBucket, targetBucket, transform = item => cloneData(item)) {
@@ -2428,10 +2954,15 @@ function getWorldBookBindingSummary(binding) {
     ...(binding?.characterBooks?.additional ?? []),
   ]).length;
   const characterSummary = binding?.preserveCharacterBooks ? '角色 保留' : `角色 ${characterCount} 本`;
-  return `全局 ${globalCount} 本 · ${characterSummary} · ${books.length} 本实时读取`;
+  const recordedBooks = books.filter(book => normalizeWorldBookEntryStates(book) !== null);
+  const entryStates = recordedBooks.flatMap(book => normalizeWorldBookEntryStates(book));
+  const entriesSummary = recordedBooks.length
+    ? `条目 ${entryStates.filter(entry => entry.enabled).length}/${entryStates.length} 开启`
+    : '未记录条目开关';
+  return `全局 ${globalCount} 本 · ${characterSummary} · ${entriesSummary}`;
 }
 
-async function captureWorldBookBinding(name, { includeData = true } = {}) {
+async function captureWorldBookBinding(name, { includeData = true, includeEntryStates = true } = {}) {
   const characterKey = getCurrentCharacterKey();
   const globalBooks = uniqueTags(host.selected_world_info);
   const characterSelection = getCurrentCharacterWorldBookSelection();
@@ -2441,12 +2972,13 @@ async function captureWorldBookBinding(name, { includeData = true } = {}) {
   };
   const bookNames = uniqueTags([globalBooks, characterBooks.primary, characterBooks.additional].flat());
   const books = bookNames.map(bookName => ({ name: bookName }));
-  if (includeData) {
+  if (includeData || includeEntryStates) {
     for (const book of books) {
       const data = await loadWorldInfo(book.name);
       assertCharacterContext(characterKey);
-      if (!data) throw new Error(`failed to load world book: ${book.name}`);
-      book.data = cloneData(data);
+      if (!data?.entries || typeof data.entries !== 'object') throw new Error(`世界书数据不完整：${book.name}`);
+      if (includeEntryStates) book.entryStates = captureWorldBookEntryStates(data);
+      if (includeData) book.data = cloneData(data);
     }
   }
   return {
@@ -2560,24 +3092,24 @@ async function saveWorldBookBinding() {
     ...characterSelection.additional,
   ]);
   const defaultName = currentNames.length ? currentNames.join(' + ') : '无世界书';
-  const name = await requestBindingName('世界书绑定名称', defaultName);
-  if (!name) return;
-  assertCharacterContext(characterKey);
   try {
-    const snapshot = await captureWorldBookBinding(name, { includeData: false });
+    const snapshot = await captureWorldBookBinding(defaultName, { includeData: false });
+    const name = await requestBindingName('世界书绑定名称', defaultName);
+    if (!name) return;
     assertCharacterContext(characterKey);
     const bindings = getCurrentCharacterBindings();
     bindings.worldBooks.items.unshift({
       ...snapshot,
+      name,
       referenceOnly: true,
-      books: snapshot.books.map(book => ({ name: book.name })),
+      books: snapshot.books.map(normalizeWorldBookReference),
     });
     if (await saveCurrentCharacterBindings(bindings)) {
       notify('success', `世界书绑定已保存：${getWorldBookBindingSummary(snapshot)}`);
     }
   } catch (error) {
     console.error('TavernAssetClassifier: failed to capture world books', error);
-    notify('error', '读取当前世界书引用失败，未保存绑定。');
+    notify('error', `世界书绑定未保存：${error.message}`);
   }
 }
 
@@ -2983,6 +3515,7 @@ async function applyWorldBookBinding(binding, { automatic = false } = {}) {
   const characterKey = getCurrentCharacterKey();
   const books = Array.isArray(binding.books) ? binding.books : [];
   const referenceOnly = binding.referenceOnly === true || books.every(book => !book?.data);
+  const hasEntryStates = books.some(book => normalizeWorldBookEntryStates(book)?.length > 0);
   const targetGlobalBooks = uniqueTags(binding.globalBooks ?? books.map(book => book.name));
   const referencedBookNames = uniqueTags([
     ...targetGlobalBooks,
@@ -2998,7 +3531,7 @@ async function applyWorldBookBinding(binding, { automatic = false } = {}) {
   try {
     host.require([
       'loadWorldInfo',
-      ...(referenceOnly ? [] : ['saveWorldInfo']),
+      ...(!referenceOnly || hasEntryStates ? ['saveWorldInfo'] : []),
       'getWorldInfoSettings', 'updateWorldInfoSettings', 'updateWorldInfoList', 'writeExtensionField', 'charSetAuxWorlds',
     ]);
     getCurrentCharacterWorldBookSelection();
@@ -3022,12 +3555,33 @@ async function applyWorldBookBinding(binding, { automatic = false } = {}) {
         contentChanged = true;
       }
     } else {
-      // Validate that the referenced books still exist, but never write their
-      // content.  Their current entries are the source of truth after edits.
+      // Validate all references before writing. Entry bodies always come from
+      // the current world book; only saved enable switches are restored.
       for (const bookName of referencedBookNames) {
         const current = await loadWorldInfo(bookName);
         assertCharacterContext(characterKey);
         if (!current) throw new Error(`找不到世界书：${bookName}`);
+      }
+      for (const book of books) {
+        if (!referencedBookNames.includes(book.name)) continue;
+        const entryStates = normalizeWorldBookEntryStates(book);
+        if (!entryStates?.length) continue;
+        const persisted = await readSavedWorldBook(book.name);
+        assertCharacterContext(characterKey);
+        // Re-read after the disk check to preserve edits made while awaiting it.
+        const current = await loadWorldInfo(book.name);
+        assertCharacterContext(characterKey);
+        if (!current?.entries) throw new Error(`世界书数据不完整：${book.name}`);
+        const target = patchWorldBookEntryStates(current, entryStates);
+        const onDisk = patchWorldBookEntryStates(persisted, entryStates);
+        if (!target.changed && !onDisk.changed && onDisk.matched >= target.matched) continue;
+        await saveWorldInfo(book.name, target.data, true);
+        assertCharacterContext(characterKey);
+        const verified = await readSavedWorldBook(book.name);
+        assertCharacterContext(characterKey);
+        if (!dataMatches(verified, target.data)) throw new Error(`未确认世界书条目开关已保存：${book.name}`);
+        contentChanged = true;
+        host.reloadWorldInfoEditor(book.name);
       }
     }
 
@@ -3060,7 +3614,7 @@ async function applyWorldBookBinding(binding, { automatic = false } = {}) {
     if (additionalChanged) charSetAuxWorlds(currentCharacterBooks.fileName, targetAdditional);
 
     const changed = contentChanged || globalSelectionChanged || primaryChanged || additionalChanged;
-    if (!automatic) notify('success', changed ? `已应用世界书绑定：${binding.name}` : '当前世界书及条目已经一致。');
+    if (!automatic) notify('success', changed ? `已应用世界书绑定：${binding.name}` : '当前世界书和已记录的条目开关已经一致。');
     return changed;
   } catch (error) {
     console.error('TavernAssetClassifier: failed to apply world books', error);
@@ -3206,26 +3760,23 @@ async function updatePresetBinding(id) {
 }
 
 async function updateWorldBookBinding(id) {
-  const bindings = getCurrentCharacterBindings();
-  const item = bindings.worldBooks.items.find(binding => binding.id === id);
-  if (!item) return;
-  const characterSelection = getCurrentCharacterWorldBookSelection();
-  const currentNames = uniqueTags([
-    ...host.selected_world_info,
-    characterSelection.primary,
-    ...characterSelection.additional,
-  ]);
-  const description = currentNames.length ? currentNames.join('、') : '无世界书';
-  if (!await requestUpdateBindingConfirmation('更新世界书绑定', `将“${item.name}”更新为当前启用及角色挂载的世界书（${description}），是否继续？`)) return;
-
+  const characterKey = getCurrentCharacterKey();
+  const original = getCurrentCharacterBindings().worldBooks.items.find(binding => binding.id === id);
+  if (!original) return;
   try {
-    const snapshot = await captureWorldBookBinding(item.name, { includeData: false });
+    const snapshot = await captureWorldBookBinding(original.name, { includeData: false });
+    const description = snapshot.books.map(book => book.name).join('、') || '无世界书';
+    if (!await requestUpdateBindingConfirmation('更新世界书绑定', `将“${original.name}”更新为当前世界书（${description}）和条目开关，是否继续？`)) return;
+    assertCharacterContext(characterKey);
+    const bindings = getCurrentCharacterBindings();
+    const item = bindings.worldBooks.items.find(binding => binding.id === id);
+    if (!item) return;
     Object.assign(item, snapshot, {
       id: item.id,
       name: item.name,
       createdAt: item.createdAt || snapshot.createdAt,
       referenceOnly: true,
-      books: snapshot.books.map(book => ({ name: book.name })),
+      books: snapshot.books.map(normalizeWorldBookReference),
       updatedAt: new Date().toISOString(),
     });
     if (await saveCurrentCharacterBindings(bindings)) {
@@ -3233,7 +3784,7 @@ async function updateWorldBookBinding(id) {
     }
   } catch (error) {
     console.error('TavernAssetClassifier: failed to update world books', error);
-    notify('error', '读取当前世界书失败，未更新绑定。');
+    notify('error', `世界书绑定未更新：${error.message}`);
   }
 }
 
@@ -5588,7 +6139,7 @@ function toggleMusicFloating() {
 }
 
 function renderMusicFloatingPlayer() {
-  ensureMusicHostStyles();
+  ensureFloatingHostStyles(getMusicHostDocuments());
   const existing = getMusicFloatingNode();
   if (!state.musicBindings?.floating) {
     getMusicHostDocuments().forEach(doc => doc.querySelector('#tac-music-floating')?.remove());
@@ -5936,7 +6487,11 @@ function renderCharacterBindingPanel() {
     state.musicPlaybackRequestId += 1;
     state.musicPlaybackPending = false;
     getMusicHostDocuments().forEach(doc => doc.querySelector('#tac-music-floating')?.remove());
-    body.innerHTML = '<div class="tac-binding-empty">打开角色卡后可以保存和加载绑定。</div>';
+    body.append(renderTheaterModule());
+    const empty = document.createElement('div');
+    empty.className = 'tac-binding-empty';
+    empty.textContent = '打开角色卡后可以保存和加载其他绑定。';
+    body.append(empty);
     return;
   }
   const bindings = getCurrentCharacterBindings();
@@ -5961,6 +6516,7 @@ function renderCharacterBindingPanel() {
     renderUserBindingModule(bindings),
     renderWorldBookBindingModule(bindings),
     renderMusicModule(bindings),
+    renderTheaterModule(),
     renderCharacterRelationModule(bindings),
   );
   searchInput.addEventListener('input', () => {
@@ -6001,12 +6557,14 @@ function mountFeatureSettingsPanel() {
   const existing = document.querySelector('#tac-extension-settings');
   if (existing) {
     renderCharacterBindingPanel();
+    mountTheaterLaunchers();
     return true;
   }
   const host = getExtensionSettingsHost();
   if (!host) return false;
   const panel = renderFeatureSettingsPanel();
   host.append(panel);
+  mountTheaterLaunchers();
   try { renderCharacterBindingPanel(); }
   catch (error) { panel.remove(); throw error; }
   return true;
@@ -6258,6 +6816,8 @@ async function start() {
 
 window.addEventListener('pagehide', event => {
   if (event.persisted) return;
+  for (const cleanup of state.theaterFloatingCleanups.values()) cleanup();
+  state.theaterFloatingCleanups.clear();
   clearInterval(state.featureMountTimer);
   clearTimeout(state.musicProgressTimer);
   state.musicProgressTimer = null;

@@ -5,7 +5,7 @@
   "optional": [],
   "js": "index.js",
   "author": "glo",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "homePage": "",
-  "description": "Classifies SillyTavern UI theme files with style, topic, color, and avatar tags."
+  "description": "Classifies SillyTavern UI theme files and provides character bindings plus an HTML theater extractor."
 }

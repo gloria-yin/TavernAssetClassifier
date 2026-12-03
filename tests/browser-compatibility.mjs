@@ -398,6 +398,39 @@ try {
   assert.deepEqual(await evaluate('__fixture.errors'), []);
   console.log('PASS preset dialogs: save/update snapshots survive preset changes, reload restores the captured order, character switches stop updates');
 
+  await navigate('fresh', 390);
+  await ready();
+  const entrySwitchBook = { metadata: { keep: 'latest' }, entries: Object.fromEntries(Array.from({ length: 6 }, (_, uid) => [uid, {
+    uid, comment: `Entry ${uid + 1}`, content: `Original ${uid + 1}`, key: [`key-${uid}`], disable: uid >= 4,
+  }])) };
+  await evaluate(`__fixture.books.Global=${JSON.stringify(entrySwitchBook)};__fixture.diskBooks.Global=structuredClone(__fixture.books.Global);`);
+  for (const [id, enabledCount] of [[0, 4], [1, 5]]) {
+    await evaluate(`__fixture.selectCharacterById(${id})`);
+    await waitFor(`__tac.state.lastAppliedCharacterBindingKey==="${id}:${id === 0 ? 'alpha' : 'beta'}.png"`);
+    await evaluate(`Object.values(__fixture.books.Global.entries).forEach((entry,index)=>entry.disable=index>=${enabledCount});__fixture.diskBooks.Global=structuredClone(__fixture.books.Global);__tac.refreshFeatureMounts();`);
+    await evaluate('document.querySelector(".tac-binding-grid > .tac-binding-module:nth-child(4) .tac-binding-save").click()');
+    await waitFor('!!document.querySelector("#tac-binding-modal input")');
+    await evaluate(`document.querySelector('#tac-binding-modal input').value='${enabledCount} entries';document.querySelector('#tac-binding-modal [data-action=confirm]').click()`);
+    const avatar = id === 0 ? 'alpha.png' : 'beta.png';
+    await waitFor(`__fixture.diskCharacters['${avatar}'].data.extensions.tavernAssetClassifier?.worldBooks.items.length===1`);
+    await waitFor('!!document.querySelector(".tac-binding-grid > .tac-binding-module:nth-child(4) .tac-binding-star")');
+    await evaluate('document.querySelector(".tac-binding-grid > .tac-binding-module:nth-child(4) .tac-binding-star").click()');
+    await waitFor(`!!__fixture.diskCharacters['${avatar}'].data.extensions.tavernAssetClassifier.worldBooks.starredId`);
+    const stored = await evaluate(`__fixture.diskCharacters['${avatar}'].data.extensions.tavernAssetClassifier.worldBooks.items[0].books.find(book=>book.name==='Global')`);
+    assert.equal(stored.entryStates.filter(entry => entry.enabled).length, enabledCount);
+    assert.equal(Object.hasOwn(stored, 'data'), false);
+  }
+  await evaluate(`__fixture.books.Global.entries[0].content='LATEST BODY';__fixture.books.Global.entries[0].key=['LATEST KEY'];__fixture.diskBooks.Global=structuredClone(__fixture.books.Global);`);
+  for (const id of [0, 1, 0]) {
+    await evaluate(`__fixture.selectCharacterById(${id})`);
+    const count = id === 0 ? 4 : 5;
+    await waitFor(`__tac.state.lastAppliedCharacterBindingKey==="${id}:${id === 0 ? 'alpha' : 'beta'}.png" && Object.values(__fixture.diskBooks.Global.entries).filter(entry=>!entry.disable).length===${count}`);
+    assert.equal(await evaluate('__fixture.diskBooks.Global.entries[0].content'), 'LATEST BODY');
+    assert.deepEqual(await evaluate('__fixture.diskBooks.Global.entries[0].key'), ['LATEST KEY']);
+  }
+  assert.deepEqual(await evaluate('__fixture.errors'), []);
+  console.log('PASS worldbook entry switches: mobile UI saves four/five enabled entries, starred bindings follow character switches, current bodies and keywords remain intact');
+
   await navigate('existing', 390);
   await ready();
   assert.equal(await evaluate('__tac.getSettings().futureField'), 'keep');

@@ -135,6 +135,7 @@ try {
   console.log('PASS native preset/user: real preset completion events, prompt order save and user interfaces');
 
   await waitFor('!!document.querySelector("#tac-character-binding-body .tac-binding-module:nth-child(2) .tac-binding-save")');
+  const nativeDialogEntriesBeforeSave = await evaluate(`(()=>{const manager=__tacNative.host.promptManager;return manager.getPromptOrderForCharacter(manager.activeCharacter).map(entry=>({name:manager.getPromptById(entry.identifier).name,enabled:entry.enabled}));})()`);
   await evaluate(`document.querySelector('#tac-character-binding-body .tac-binding-module:nth-child(2) .tac-binding-save').click()`);
   await waitFor('!!document.querySelector("#tac-binding-modal input")');
   await evaluate(`(async()=>{const select=document.querySelector('#settings_preset_openai');const option=[...select.options].find(o=>o.value!==select.value);await __tacNative.applyPresetBinding({presetName:option.textContent,promptOrder:[]});document.querySelector('#tac-binding-modal input').value='Native dialog snapshot';document.querySelector('#tac-binding-modal [data-action=confirm]').click();})()`);
@@ -142,7 +143,7 @@ try {
   await waitFor(`(async()=>{const b=await ${readNativeBindings};return b?.presets.items.some(item=>item.name==='Native dialog snapshot');})()`);
   const nativeDialogSaved = (await evaluate(readNativeBindings)).presets.items.find(item => item.name === 'Native dialog snapshot');
   assert.equal(nativeDialogSaved.presetName, await evaluate('__nativePreset.presetName'));
-  assert.deepEqual(nativeDialogSaved.promptEntries, await evaluate('__nativePreset.promptEntries'));
+  assert.deepEqual(nativeDialogSaved.promptEntries, nativeDialogEntriesBeforeSave);
   await evaluate(`__tacNative.applyPresetBinding(${JSON.stringify(nativeDialogSaved)})`);
   assert.deepEqual(await evaluate('__tacNative.host.promptManager.getPromptOrderForCharacter(__tacNative.host.promptManager.activeCharacter)'), desiredNativeOrder);
   await waitFor('!!document.querySelector(".tac-binding-update")');
@@ -152,7 +153,7 @@ try {
   await waitFor(`(async()=>{const b=await ${readNativeBindings};return !!b.presets.items.find(item=>item.id===${JSON.stringify(nativeDialogSaved.id)}).updatedAt;})()`);
   const nativeDialogUpdated = (await evaluate(readNativeBindings)).presets.items.find(item => item.id === nativeDialogSaved.id);
   assert.equal(nativeDialogUpdated.presetName, nativeDialogSaved.presetName);
-  assert.deepEqual(nativeDialogUpdated.promptEntries, await evaluate('__nativePreset.promptEntries'));
+  assert.deepEqual(nativeDialogUpdated.promptEntries, nativeDialogSaved.promptEntries);
   await evaluate(`__tacNative.applyPresetBinding(${JSON.stringify(nativeDialogUpdated)})`);
   assert.equal(await evaluate('document.querySelector("#settings_preset_openai").selectedOptions[0].textContent.trim()'), nativeDialogSaved.presetName);
   assert.ok(JSON.parse(await readFile(join(userRoot, 'settings.json'), 'utf8')).oai_settings.prompt_order.some(item => JSON.stringify(item.order) === JSON.stringify(desiredNativeOrder)));
@@ -163,6 +164,40 @@ try {
   assert.deepEqual(await evaluate('__tacNative.readSavedWorldBook("TAC native smoke")'), book);
   assert.deepEqual(await evaluate('__nativeErrors'), []);
   console.log('PASS native worldbook: complete JSON restored and verified after a real disk write');
+
+  const switchBook = { metadata: { keep: true }, entries: Object.fromEntries(Array.from({ length: 6 }, (_, uid) => [uid, {
+    uid, comment: `Entry ${uid + 1}`, content: `Current body ${uid}`, key: [`key-${uid}`], disable: uid >= 4,
+  }])) };
+  await evaluate(`(async()=>{
+    const host=__tacNative.host;
+    await host.saveWorldInfo('TAC entry switches',${JSON.stringify(switchBook)},true);
+    host.updateWorldInfoSettings(structuredClone(host.getWorldInfoSettings()),['TAC entry switches']);
+    await host.updateWorldInfoList();
+    window.__nativeFour=await __tacNative.captureWorldBookBinding('Four entries',{includeData:false});
+    __nativeFour.referenceOnly=true;
+    const five=structuredClone(await host.loadWorldInfo('TAC entry switches'));
+    five.entries[4].disable=false;
+    await host.saveWorldInfo('TAC entry switches',five,true);
+    window.__nativeFive=await __tacNative.captureWorldBookBinding('Five entries',{includeData:false});
+    __nativeFive.referenceOnly=true;
+    await __tacNative.saveCurrentCharacterBindings({worldBooks:{starredId:__nativeFour.id,items:[__nativeFour,__nativeFive]}});
+    const latest=structuredClone(await host.loadWorldInfo('TAC entry switches'));
+    latest.entries[0].content='LATEST BODY';latest.entries[0].key=['LATEST KEY'];
+    await host.saveWorldInfo('TAC entry switches',latest,true);
+  })()`);
+  const nativeSwitchBindings = (await evaluate(readNativeBindings)).worldBooks.items;
+  assert.deepEqual(nativeSwitchBindings.map(item => item.books.find(book => book.name === 'TAC entry switches').entryStates.filter(entry => entry.enabled).length), [4, 5]);
+  assert.ok(nativeSwitchBindings.every(item => item.books.every(book => !Object.hasOwn(book, 'data'))));
+  for (const binding of [nativeSwitchBindings[0], nativeSwitchBindings[1], nativeSwitchBindings[0]]) {
+    await evaluate(`__tacNative.applyWorldBookBinding(${JSON.stringify(binding)},{automatic:true})`);
+    const persisted = await evaluate('__tacNative.readSavedWorldBook("TAC entry switches")');
+    assert.equal(Object.values(persisted.entries).filter(entry => !entry.disable).length, binding.name.startsWith('Four') ? 4 : 5);
+    assert.equal(persisted.entries[0].content, 'LATEST BODY');
+    assert.deepEqual(persisted.entries[0].key, ['LATEST KEY']);
+    assert.deepEqual(persisted.metadata, { keep: true });
+  }
+  assert.deepEqual(await evaluate('__nativeErrors'), []);
+  console.log('PASS native entry switches: names and flags persist on the character card; four/five switches restore on disk while latest text and keywords remain intact');
 } catch (error) {
   console.error(serverLog.slice(-4000));
   throw error;
