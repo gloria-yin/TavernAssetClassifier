@@ -27,14 +27,14 @@ const themeMarkup = `<div id="UI-presets-block"><div class="flex-container"><sel
 function installFixture(mode) {
   const copy = value => structuredClone(value);
   const events = new Map();
-  const types = { APP_READY: 'app_ready', CHAT_CHANGED: 'chat_changed', CHARACTER_EDITED: 'character_edited', SETTINGS_UPDATED: 'settings_updated', OAI_PRESET_CHANGED_AFTER: 'preset_after', CHAT_COMPLETION_SETTINGS_READY: 'completion_ready', PRESET_CHANGED: 'preset_changed' };
+  const types = { APP_READY: 'app_ready', CHAT_CHANGED: 'chat_changed', MESSAGE_RECEIVED: 'message_received', CHARACTER_EDITED: 'character_edited', SETTINGS_UPDATED: 'settings_updated', OAI_PRESET_CHANGED_AFTER: 'preset_after', CHAT_COMPLETION_SETTINGS_READY: 'completion_ready', PRESET_CHANGED: 'preset_changed' };
   const eventSource = {
     on(name, callback) { if (!events.has(name)) events.set(name, new Set()); events.get(name).add(callback); },
     removeListener(name, callback) { events.get(name)?.delete(callback); },
     async emit(name, ...args) { for (const callback of [...(events.get(name) || [])]) await callback(...args); },
   };
   const f = window.__fixture = {
-    events, types, eventSource, calls: [], messages: [], errors: [], characterId: 0, userName: 'Owner', avatar: 'a.png', saves: 0, mainApi: 'openai',
+    events, types, eventSource, calls: [], messages: [], errors: [], chat: [], characterId: 0, userName: 'Owner', avatar: 'a.png', saves: 0, mainApi: 'openai',
     extensionSettings: mode === 'existing' ? { tavernAssetClassifier: { files: { Alpha: { style: ['kept'], favorite: true, background: 'garden.jpg' } }, futureField: 'keep' }, anotherExtension: { keep: true } } : {},
     power: { theme: 'Alpha', personas: { 'a.png': 'Owner', 'b.png': 'Reader' }, avatar_style: 0 },
     background: { name: '', url: '' },
@@ -84,7 +84,7 @@ function installFixture(mode) {
   };
   f.updateWorldInfoList = async () => { f.calls.push('refresh-worlds'); };
   f.getContext = () => ({
-    characterId: f.characterId, characters: f.characters, name1: f.userName, extensionSettings: f.extensionSettings, mainApi: f.mainApi,
+    characterId: f.characterId, characters: f.characters, chat: f.chat, name1: f.userName, extensionSettings: f.extensionSettings, mainApi: f.mainApi,
     powerUserSettings: f.power, eventSource, eventTypes: types, chatCompletionSettings: { preset_settings_openai: f.presetName },
     getRequestHeaders: f.getRequestHeaders, getThumbnailUrl: f.getThumbnailUrl, saveSettingsDebounced: f.saveSettingsDebounced,
     writeExtensionField: f.writeExtensionField, unshallowCharacter: f.unshallowCharacter, selectCharacterById: f.selectCharacterById,
@@ -400,6 +400,52 @@ try {
 
   await navigate('fresh', 390);
   await ready();
+  const theaterTitles = '[...document.querySelectorAll(".tac-theater-card:not([hidden]) span")].map(span=>span.textContent)';
+  const chooseTheaterSort = order => evaluate(`(() => {
+    const sort = document.querySelector('[data-theater-sort]');
+    sort.value = ${JSON.stringify(order)};
+    sort.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await evaluate(`(() => {
+    __tac.getSettings().theater = { rules: [{ start: '<small_theater>', end: '</small_theater>' }] };
+    __fixture.chat = [
+      { mes: '<small_theater><h3>片段 10</h3></small_theater>' },
+      ...Array.from({ length: 100 }, () => ({ mes: '普通聊天' })),
+      { mes: '<small_theater>标题：跨楼层' },
+      { mes: '</small_theater>' },
+      { mes: '<small_theater><h3>片段 1</h3></small_theater><small_theater><h3>片段 2</h3></small_theater>' },
+    ];
+    document.querySelector('.tac-theater-module [data-theater-open]').click();
+  })()`);
+  assert.deepEqual(await evaluate(theaterTitles), ['片段 10', '片段 1', '片段 2']);
+  await chooseTheaterSort('floor-desc');
+  assert.deepEqual(await evaluate(theaterTitles), ['片段 1', '片段 2', '片段 10']);
+  const searchTheater = query => evaluate(`(() => {
+    const search = document.querySelector('[data-theater-search]');
+    search.value = ${JSON.stringify(query)};
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await searchTheater('片段 3');
+  assert.deepEqual(await evaluate(theaterTitles), []);
+  await evaluate(`__fixture.chat.push({mes: '<small_theater><h3>片段 3</h3></small_theater>'}); __fixture.eventSource.emit(__fixture.types.MESSAGE_RECEIVED, __fixture.chat.length - 1);`);
+  assert.deepEqual(await evaluate(theaterTitles), ['片段 3']);
+  await searchTheater('');
+  assert.deepEqual(await evaluate(theaterTitles), ['片段 3', '片段 1', '片段 2', '片段 10']);
+  await chooseTheaterSort('name');
+  assert.deepEqual(await evaluate(theaterTitles), ['片段 1', '片段 2', '片段 3', '片段 10']);
+  await evaluate(`document.querySelectorAll('.tac-theater-card-open')[2].click();
+    window.theaterContent = document.querySelector('.tac-theater-content');
+    __fixture.chat.push({mes: '<small_theater><h3>片段 4</h3></small_theater>'}); __fixture.eventSource.emit(__fixture.types.MESSAGE_RECEIVED, __fixture.chat.length - 1);`);
+  assert.equal(await evaluate(`theaterContent === document.querySelector('.tac-theater-content')`), true);
+  await evaluate(`document.querySelector('[data-theater-next]').click()`);
+  assert.equal(await evaluate(`document.querySelector('.tac-theater-detail h1').textContent`), '片段 4');
+  await evaluate(`__fixture.chat = [{mes: '普通聊天'}]; __fixture.eventSource.emit(__fixture.types.CHAT_CHANGED);`);
+  assert.deepEqual(await evaluate(theaterTitles), []);
+  await evaluate(`document.querySelector('[data-theater-close]').click(); document.querySelector('.tac-theater-module [data-theater-open]').click();`);
+  assert.equal(await evaluate(`document.querySelector('[data-theater-sort]').value`), 'name');
+  await evaluate(`document.querySelector('[data-theater-close]').click()`);
+  console.log('PASS theater: full chat history, saved sort order, live list and navigation updates');
+
   const entrySwitchBook = { metadata: { keep: 'latest' }, entries: Object.fromEntries(Array.from({ length: 6 }, (_, uid) => [uid, {
     uid, comment: `Entry ${uid + 1}`, content: `Original ${uid + 1}`, key: [`key-${uid}`], disable: uid >= 4,
   }])) };

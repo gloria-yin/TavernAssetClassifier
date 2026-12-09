@@ -49,6 +49,7 @@ const state = {
   promptOrderSavePending: false,
   featureMountTimer: null,
   theaterFloatingCleanups: new Map(),
+  refreshTheaterExplorer: null,
   started: false,
   starting: null,
   stylePromise: null,
@@ -175,8 +176,15 @@ function saveSettings() {
 
 // 小剧场提取器使用全局扩展设置，因此切换角色或聊天时仍能读取当前聊天的全部内容。
 const THEATER_MODES = ['off', 'floating', 'magic'];
+const THEATER_SORT_OPTIONS = [
+  ['floor-asc', '楼层升序'],
+  ['floor-desc', '楼层降序'],
+  ['name', '名称排序'],
+];
+const theaterTitleCollator = new Intl.Collator('zh-CN', { numeric: true });
 const DEFAULT_THEATER_SETTINGS = {
   mode: 'off',
+  sortOrder: 'floor-asc',
   rules: [],
   fontSize: 18,
   autoExpand: true,
@@ -197,6 +205,7 @@ function normalizeTheaterSettings(value = {}) {
   const fontSize = Number(source.fontSize);
   return {
     mode: THEATER_MODES.includes(source.mode) ? source.mode : DEFAULT_THEATER_SETTINGS.mode,
+    sortOrder: THEATER_SORT_OPTIONS.some(([value]) => value === source.sortOrder) ? source.sortOrder : DEFAULT_THEATER_SETTINGS.sortOrder,
     rules,
     fontSize: Number.isFinite(fontSize) ? Math.min(32, Math.max(12, Math.round(fontSize))) : DEFAULT_THEATER_SETTINGS.fontSize,
     autoExpand: source.autoExpand !== false,
@@ -398,6 +407,15 @@ function collectTheaters() {
   }))).filter(entry => !deleted.has(entry.id));
 }
 
+function sortTheaterEntries(entries, order) {
+  return entries.sort((a, b) => {
+    const floorOrder = a.messageIndex - b.messageIndex;
+    if (order === 'floor-desc') return -floorOrder || a.ordinal - b.ordinal;
+    const titleOrder = order === 'name' ? theaterTitleCollator.compare(a.title, b.title) : 0;
+    return titleOrder || floorOrder || a.ordinal - b.ordinal;
+  });
+}
+
 function theaterHostDocuments() {
   const docs = [];
   try { if (window.parent && window.parent !== window && window.parent.document?.body) docs.push(window.parent.document); } catch (_) {}
@@ -406,6 +424,7 @@ function theaterHostDocuments() {
 }
 
 function closeTheaterExplorer() {
+  state.refreshTheaterExplorer = null;
   theaterHostDocuments().forEach(doc => {
     doc.querySelector('#tac-theater-overlay')?.remove();
     doc.body?.classList.remove('tac-theater-open');
@@ -426,75 +445,197 @@ function requestTheaterDeleteConfirmation(title) {
   });
 }
 
-function theaterOverlayHtml(entries, selectedId = '', view = 'all') {
-  const settings = getTheaterSettings(false);
-  const favoriteSet = new Set(settings.favorites);
-  const selected = entries.find(entry => entry.id === selectedId);
+function theaterOverlayHtml(settings) {
+  const sortOptions = THEATER_SORT_OPTIONS.map(([value, label]) =>
+    `<option value="${value}"${settings.sortOrder === value ? ' selected' : ''}>${label}</option>`).join('');
+  return `<div class="tac-theater-window" role="dialog" aria-modal="true" aria-label="小剧场提取器">
+    <header class="tac-theater-header">
+      <div><span class="tac-theater-kicker">TAVERN THEATER</span><h2>小剧场提取器</h2><small data-theater-count></small></div>
+      <div class="tac-theater-actions">
+        <select class="text_pole tac-theater-sort" data-theater-sort aria-label="排序方式">${sortOptions}</select>
+        <button type="button" class="menu_button" data-theater-settings title="设置"><i class="fa-solid fa-gear"></i></button>
+        <button type="button" class="menu_button" data-theater-close title="关闭"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+    </header>
+    <main class="tac-theater-main"></main>
+  </div>`;
+}
+
+function theaterCardsHtml(entries, favoriteSet, view) {
   const shownEntries = view === 'favorites' ? entries.filter(entry => favoriteSet.has(entry.id)) : entries;
-  const cards = shownEntries.map(entry => `<div class="tac-theater-card${favoriteSet.has(entry.id) ? ' is-favorite' : ''}"><button type="button" class="tac-theater-card-open" data-theater-open="${entry.id}"><span>${theaterHtmlEscape(entry.title)}</span><small>第 ${entry.messageIndex + 1} 条 · ${theaterHtmlEscape(entry.messageName)}</small></button><button type="button" class="tac-theater-card-favorite${favoriteSet.has(entry.id) ? ' active' : ''}" data-theater-card-favorite="${entry.id}" title="${favoriteSet.has(entry.id) ? '取消收藏' : '收藏'}"><i class="fa-solid fa-star"></i></button></div>`).join('');
+  const emptyText = view === 'favorites' ? '当前还没有收藏的小剧场。' : '当前聊天没有匹配已保存正则规则的小剧场。';
+  return shownEntries.map(entry => `<div class="tac-theater-card${favoriteSet.has(entry.id) ? ' is-favorite' : ''}">
+    <button type="button" class="tac-theater-card-open" data-theater-open="${entry.id}"><span>${theaterHtmlEscape(entry.title)}</span><small>第 ${entry.messageIndex + 1} 条 · ${theaterHtmlEscape(entry.messageName)}</small></button>
+    <button type="button" class="tac-theater-card-favorite${favoriteSet.has(entry.id) ? ' active' : ''}" data-theater-card-favorite="${entry.id}" title="${favoriteSet.has(entry.id) ? '取消收藏' : '收藏'}"><i class="fa-solid fa-star"></i></button>
+  </div>`).join('') || `<div class="tac-theater-empty">${emptyText}</div>`;
+}
+
+function theaterMainHtml(entries, selected, settings, favoriteSet, view) {
   const libraryTitle = view === 'favorites' ? '收藏的小剧场' : '全部小剧场';
+  if (selected) {
+    const isFavorite = favoriteSet.has(selected.id);
+    return `<article class="tac-theater-detail">
+      <div class="tac-theater-detail-top">
+        <button type="button" class="menu_button" data-theater-back>${libraryTitle}</button>
+        <div class="tac-theater-detail-actions">
+          <button type="button" class="menu_button tac-theater-favorite${isFavorite ? ' active' : ''}" data-theater-favorite><i class="fa-solid fa-star"></i> ${isFavorite ? '取消收藏' : '收藏'}</button>
+          <button type="button" class="menu_button tac-theater-delete" data-theater-delete><i class="fa-solid fa-trash"></i> 删除</button>
+        </div>
+      </div>
+      <h1>${theaterHtmlEscape(selected.title)}</h1>
+      <small class="tac-theater-meta">第 ${selected.messageIndex + 1} 条消息 · ${theaterHtmlEscape(selected.messageName)}</small>
+      <div class="tac-theater-content${settings.autoExpand ? ' is-expanded' : ''}" style="--tac-theater-font-size:${settings.fontSize}px">${settings.plainText ? `<pre>${theaterHtmlEscape(selected.plain)}</pre>` : theaterRenderContent(selected.raw, settings)}</div>
+      ${settings.autoExpand ? '' : '<button type="button" class="menu_button tac-theater-expand" data-theater-expand>展开内容</button>'}
+      <nav class="tac-theater-nav">
+        <button type="button" class="menu_button" data-theater-prev>← 上一篇</button>
+        <button type="button" class="menu_button" data-theater-next>下一篇 →</button>
+      </nav>
+    </article>`;
+  }
   const libraryDescription = view === 'favorites' ? '当前聊天中已收藏的小剧场' : '只按设置中填写的正则规则提取';
   const toggleLabel = view === 'favorites' ? '全部小剧场' : '收藏';
-  const emptyText = view === 'favorites' ? '当前还没有收藏的小剧场。' : '当前聊天没有匹配已保存正则规则的小剧场。';
-  return `<div class="tac-theater-window" role="dialog" aria-modal="true" aria-label="小剧场提取器"><header class="tac-theater-header"><div><span class="tac-theater-kicker">TAVERN THEATER</span><h2>小剧场提取器</h2><small>${entries.length} 篇 · ${entries.filter(entry => favoriteSet.has(entry.id)).length} 篇收藏</small></div><div class="tac-theater-actions"><button type="button" class="menu_button" data-theater-settings title="设置"><i class="fa-solid fa-gear"></i></button><button type="button" class="menu_button" data-theater-close title="关闭"><i class="fa-solid fa-xmark"></i></button></div></header><main class="tac-theater-main">${selected ? `<article class="tac-theater-detail"><div class="tac-theater-detail-top"><button type="button" class="menu_button" data-theater-back>${libraryTitle}</button><div class="tac-theater-detail-actions"><button type="button" class="menu_button tac-theater-favorite${favoriteSet.has(selected.id) ? ' active' : ''}" data-theater-favorite="${selected.id}"><i class="fa-solid fa-star"></i> ${favoriteSet.has(selected.id) ? '取消收藏' : '收藏'}</button><button type="button" class="menu_button tac-theater-delete" data-theater-delete="${selected.id}"><i class="fa-solid fa-trash"></i> 删除</button></div></div><h1>${theaterHtmlEscape(selected.title)}</h1><small class="tac-theater-meta">第 ${selected.messageIndex + 1} 条消息 · ${theaterHtmlEscape(selected.messageName)}</small><div class="tac-theater-content${settings.autoExpand ? ' is-expanded' : ''}" style="--tac-theater-font-size:${settings.fontSize}px">${settings.plainText ? `<pre>${theaterHtmlEscape(selected.plain)}</pre>` : theaterRenderContent(selected.raw, settings)}</div>${settings.autoExpand ? '' : '<button type="button" class="menu_button tac-theater-expand" data-theater-expand>展开内容</button>'}<nav class="tac-theater-nav"><button type="button" class="menu_button" data-theater-prev="${entries[Math.max(0, entries.indexOf(selected) - 1)]?.id || ''}">← 上一篇</button><button type="button" class="menu_button" data-theater-next="${entries[Math.min(entries.length - 1, entries.indexOf(selected) + 1)]?.id || ''}">下一篇 →</button></nav></article>` : `<div class="tac-theater-library"><div class="tac-theater-library-head"><div><div class="tac-theater-library-title-row"><h1>${libraryTitle}</h1><button type="button" class="menu_button tac-theater-view-toggle" data-theater-view-toggle><i class="fa-solid fa-star"></i> ${toggleLabel}</button></div><p>${libraryDescription}</p></div><input type="search" data-theater-search placeholder="搜索名称或消息"></div><section class="tac-theater-section"><div class="tac-theater-grid">${cards || `<div class="tac-theater-empty">${emptyText}</div>`}</div></section></div>`}</main></div>`;
+  return `<div class="tac-theater-library">
+    <div class="tac-theater-library-head">
+      <div><div class="tac-theater-library-title-row"><h1>${libraryTitle}</h1><button type="button" class="menu_button tac-theater-view-toggle" data-theater-view-toggle><i class="fa-solid fa-star"></i> ${toggleLabel}</button></div><p>${libraryDescription}</p></div>
+      <input type="search" data-theater-search placeholder="搜索名称或消息">
+    </div>
+    <section class="tac-theater-section"><div class="tac-theater-grid">${theaterCardsHtml(entries, favoriteSet, view)}</div></section>
+  </div>`;
 }
 
 function openTheaterExplorer(selectedId = '', view = 'all') {
-  const entries = collectTheaters();
-  ensureFloatingHostStyles(theaterHostDocuments());
-  const doc = theaterHostDocuments()[0] || document;
-  doc.querySelector('#tac-theater-overlay')?.remove();
+  const docs = theaterHostDocuments();
+  ensureFloatingHostStyles(docs);
+  const doc = docs[0] || document;
+  closeTheaterExplorer();
   const overlay = doc.createElement('div');
   overlay.id = 'tac-theater-overlay';
   overlay.className = 'tac-theater-overlay';
-  overlay.dataset.theaterView = view === 'favorites' ? 'favorites' : 'all';
-  overlay.innerHTML = theaterOverlayHtml(entries, selectedId, overlay.dataset.theaterView);
+  overlay.innerHTML = theaterOverlayHtml(getTheaterSettings(false));
   doc.documentElement.append(overlay);
   doc.body.classList.add('tac-theater-open');
-  const rerender = (id, nextView = overlay.dataset.theaterView || 'all') => {
-    overlay.dataset.theaterView = nextView === 'favorites' ? 'favorites' : 'all';
-    overlay.innerHTML = theaterOverlayHtml(collectTheaters(), id, overlay.dataset.theaterView);
-    bind();
+
+  const main = overlay.querySelector('.tac-theater-main');
+  const count = overlay.querySelector('[data-theater-count]');
+  let entries = [];
+  let selected;
+  let query = '';
+  const updateCount = favoriteSet => {
+    const favoriteCount = entries.filter(entry => favoriteSet.has(entry.id)).length;
+    count.textContent = `${entries.length} 篇 · ${favoriteCount} 篇收藏`;
   };
-  const bind = () => {
-    overlay.querySelector('[data-theater-close]')?.addEventListener('click', closeTheaterExplorer);
-    overlay.querySelector('[data-theater-settings]')?.addEventListener('click', openTheaterSettingsModal);
-    overlay.querySelector('[data-theater-back]')?.addEventListener('click', () => rerender(''));
-    overlay.querySelector('[data-theater-view-toggle]')?.addEventListener('click', () => {
-      rerender('', overlay.dataset.theaterView === 'favorites' ? 'all' : 'favorites');
-    });
-    overlay.querySelector('[data-theater-expand]')?.addEventListener('click', event => { overlay.querySelector('.tac-theater-content')?.classList.add('is-expanded'); event.currentTarget.remove(); });
-    overlay.querySelectorAll('[data-theater-open]').forEach(button => button.addEventListener('click', () => rerender(button.dataset.theaterOpen)));
-    overlay.querySelectorAll('[data-theater-card-favorite]').forEach(button => button.addEventListener('click', event => {
-      event.stopPropagation();
-      const settings = getTheaterSettings();
-      const id = button.dataset.theaterCardFavorite;
-      settings.favorites = settings.favorites.includes(id) ? settings.favorites.filter(value => value !== id) : [...settings.favorites, id];
-      saveSettings();
-      rerender('', overlay.dataset.theaterView || 'all');
-    }));
-    overlay.querySelector('[data-theater-favorite]')?.addEventListener('click', () => {
-      const settings = getTheaterSettings(); const id = overlay.querySelector('[data-theater-favorite]').dataset.theaterFavorite;
-      settings.favorites = settings.favorites.includes(id) ? settings.favorites.filter(value => value !== id) : [...settings.favorites, id]; saveSettings(); rerender(id);
-    });
-    overlay.querySelector('[data-theater-delete]')?.addEventListener('click', async () => {
-      const button = overlay.querySelector('[data-theater-delete]');
-      const id = button?.dataset.theaterDelete;
-      const entry = collectTheaters().find(item => item.id === id);
-      if (!id || !entry) return;
-      const confirmed = await requestTheaterDeleteConfirmation(entry.title);
-      if (!confirmed) return;
-      const settings = getTheaterSettings();
-      settings.deleted = uniqueTags([...settings.deleted, id]);
-      saveSettings();
-      rerender('');
-    });
-    ['prev', 'next'].forEach(direction => overlay.querySelector(`[data-theater-${direction}]`)?.addEventListener('click', event => { if (event.currentTarget.dataset[`theater${direction[0].toUpperCase()}${direction.slice(1)}`]) rerender(event.currentTarget.dataset[`theater${direction[0].toUpperCase()}${direction.slice(1)}`]); }));
-    overlay.querySelector('[data-theater-search]')?.addEventListener('input', event => {
-      const value = event.target.value.toLowerCase(); overlay.querySelectorAll('[data-theater-open]').forEach(button => { button.hidden = !button.textContent.toLowerCase().includes(value); });
+  const updateNavigation = favoriteSet => {
+    const index = entries.indexOf(selected);
+    const inView = entry => view !== 'favorites' || favoriteSet.has(entry.id);
+    const neighbors = {
+      prev: entries.slice(0, index).findLast(inView),
+      next: entries.slice(index + 1).find(inView),
+    };
+    for (const [direction, entry] of Object.entries(neighbors)) {
+      const button = main.querySelector(`[data-theater-${direction}]`);
+      button.dataset.theaterTarget = entry?.id || '';
+      button.disabled = !entry;
+    }
+  };
+  const applySearch = () => {
+    const value = query.toLowerCase();
+    main.querySelectorAll('.tac-theater-card').forEach(card => {
+      card.hidden = !card.querySelector('[data-theater-open]').textContent.toLowerCase().includes(value);
     });
   };
-  bind();
+  const toggleFavorite = id => {
+    const settings = getTheaterSettings();
+    settings.favorites = settings.favorites.includes(id) ? settings.favorites.filter(value => value !== id) : [...settings.favorites, id];
+    saveSettings();
+    render(selected?.id);
+  };
+  const render = (id = '') => {
+    const settings = getTheaterSettings(false);
+    entries = sortTheaterEntries(collectTheaters(), settings.sortOrder);
+    selected = entries.find(entry => entry.id === id);
+    const favoriteSet = new Set(settings.favorites);
+    updateCount(favoriteSet);
+    main.innerHTML = theaterMainHtml(entries, selected, settings, favoriteSet, view);
+    main.scrollTop = 0;
+    if (selected) {
+      updateNavigation(favoriteSet);
+      main.querySelector('[data-theater-back]').onclick = () => render();
+      main.querySelector('[data-theater-favorite]').onclick = () => toggleFavorite(id);
+      main.querySelector('[data-theater-delete]').onclick = async () => {
+        const confirmed = await requestTheaterDeleteConfirmation(selected.title);
+        if (!confirmed || !overlay.isConnected || selected?.id !== id) return;
+        const next = getTheaterSettings();
+        next.deleted = uniqueTags([...next.deleted, id]);
+        saveSettings();
+        render();
+      };
+      const expand = main.querySelector('[data-theater-expand]');
+      if (expand) expand.onclick = () => {
+        main.querySelector('.tac-theater-content').classList.add('is-expanded');
+        expand.remove();
+      };
+      main.querySelectorAll('.tac-theater-nav button').forEach(button => {
+        button.onclick = () => render(button.dataset.theaterTarget);
+      });
+      return;
+    }
+    const search = main.querySelector('[data-theater-search]');
+    search.value = query;
+    search.oninput = () => {
+      query = search.value;
+      applySearch();
+    };
+    applySearch();
+    main.querySelector('[data-theater-view-toggle]').onclick = () => {
+      view = view === 'favorites' ? 'all' : 'favorites';
+      render();
+    };
+    main.querySelector('.tac-theater-grid').onclick = event => {
+      const card = event.target.closest('.tac-theater-card');
+      if (!card) return;
+      const favorite = event.target.closest('[data-theater-card-favorite]');
+      if (favorite) toggleFavorite(favorite.dataset.theaterCardFavorite);
+      else if (event.target.closest('[data-theater-open]')) render(card.querySelector('[data-theater-open]').dataset.theaterOpen);
+    };
+  };
+  const refresh = (chatChanged = false) => {
+    if (!overlay.isConnected) return;
+    if (chatChanged) {
+      query = '';
+      render();
+      return;
+    }
+    const settings = getTheaterSettings(false);
+    const nextEntries = sortTheaterEntries(collectTheaters(), settings.sortOrder);
+    if (entries.length === nextEntries.length && nextEntries.every((entry, index) =>
+      entry.id === entries[index].id && entry.messageName === entries[index].messageName)) return;
+    entries = nextEntries;
+    const favoriteSet = new Set(settings.favorites);
+    if (selected) {
+      const current = entries.find(entry => entry.id === selected.id);
+      if (!current || current.messageName !== selected.messageName) {
+        render(current?.id);
+        return;
+      }
+      selected = current;
+      updateNavigation(favoriteSet);
+    } else {
+      main.querySelector('.tac-theater-grid').innerHTML = theaterCardsHtml(entries, favoriteSet, view);
+      applySearch();
+    }
+    updateCount(favoriteSet);
+  };
+
+  overlay.querySelector('[data-theater-close]').onclick = closeTheaterExplorer;
+  overlay.querySelector('[data-theater-settings]').onclick = openTheaterSettingsModal;
+  overlay.querySelector('[data-theater-sort]').onchange = event => {
+    const settings = getTheaterSettings();
+    settings.sortOrder = event.target.value;
+    saveSettings();
+    refresh();
+  };
+  render(selectedId);
+  state.refreshTheaterExplorer = refresh;
 }
 
 function openTheaterSettingsModal() {
@@ -6797,7 +6938,13 @@ async function start() {
     if (!getSettings()) throw new Error('酒馆扩展设置尚未就绪，请重试。');
     state.started = true;
     bindHostEvent('APP_READY', retryPendingCharacterBindings);
-    bindHostEvent('CHAT_CHANGED', handleCharacterBindingContextChanged);
+    bindHostEvent('CHAT_CHANGED', () => {
+      handleCharacterBindingContextChanged();
+      state.refreshTheaterExplorer?.(true);
+    });
+    for (const event of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_UPDATED']) {
+      bindHostEvent(event, () => state.refreshTheaterExplorer?.());
+    }
     bindHostEvent('CHARACTER_EDITED', scheduleCharacterBindingRender);
     bindHostEvent('CHAT_COMPLETION_SETTINGS_READY', retryPendingCharacterBindings);
     bindHostEvent('OAI_PRESET_CHANGED_AFTER', retryPendingCharacterBindings);
@@ -6816,6 +6963,7 @@ async function start() {
 
 window.addEventListener('pagehide', event => {
   if (event.persisted) return;
+  closeTheaterExplorer();
   for (const cleanup of state.theaterFloatingCleanups.values()) cleanup();
   state.theaterFloatingCleanups.clear();
   clearInterval(state.featureMountTimer);

@@ -16,7 +16,8 @@ const source = (await readFile(new URL('index.js', root), 'utf8')).replace(/\r\n
 const styles = await readFile(new URL('style.css', root), 'utf8');
 const functions = [
   'ensureFloatingHostStyles', 'theaterHtmlEscape', 'theaterHostDocuments',
-  'closeTheaterExplorer', 'theaterOverlayHtml', 'openTheaterExplorer',
+  'closeTheaterExplorer', 'theaterOverlayHtml', 'theaterCardsHtml', 'theaterMainHtml',
+  'sortTheaterEntries', 'openTheaterExplorer',
   'makeTheaterFloatingDraggable', 'removeTheaterFloatingLauncher', 'mountTheaterLaunchers',
 ].map(name => {
   const match = source.match(new RegExp('function ' + name + '\\([^]*?\\n\\}'));
@@ -25,7 +26,8 @@ const functions = [
 }).join('\n');
 const fixture = `
 const state = {theaterFloatingCleanups:new Map()};
-const settings = {mode:'floating',favorites:[],deleted:[],rules:[],autoExpand:true,plainText:true,fontSize:18};
+${source.slice(source.indexOf('const THEATER_SORT_OPTIONS'), source.indexOf('const DEFAULT_THEATER_SETTINGS'))}
+const settings = {mode:'floating',sortOrder:'floor-asc',favorites:[],deleted:[],rules:[],autoExpand:true,plainText:true,fontSize:18};
 const getTheaterSettings = () => settings;
 const collectTheaters = () => [];
 const openTheaterSettingsModal = () => {};
