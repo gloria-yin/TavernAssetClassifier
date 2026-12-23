@@ -4419,11 +4419,12 @@ function findMusicTrackIndex(track) {
 
 function parseMusicLyrics(value) {
   const entries = [];
-  String(value || '').split(/\r?\n/).forEach(line => {
-    const timestamps = [...line.matchAll(/\[(\d{1,3}):(\d{1,2}(?:\.\d{1,3})?)\]/g)];
-    const text = line.replace(/\[\d{1,3}:\d{1,2}(?:\.\d{1,3})?\]/g, '').trim();
+  const stamp = /\[\s*(\d{1,3}):([0-5]?\d)(?:[.:,](\d{1,6}))?\s*\]/g;
+  String(value || '').split(/\r\n?|\n/).forEach(line => {
+    const timestamps = [...line.matchAll(stamp)];
+    const text = line.replace(stamp, '').replace(/<\d+:\d+(?:\.\d+)?>/g, '').trim();
     timestamps.forEach(match => {
-      const time = Number(match[1]) * 60 + Number(match[2]);
+      const time = Number(match[1]) * 60 + Number(match[2]) + Number('0.' + (match[3] || '0'));
       if (Number.isFinite(time) && text) entries.push({ time, text });
     });
   });
@@ -4443,7 +4444,7 @@ function getCurrentMusicLyric(track, currentTime = 0) {
       return parsed;
     })();
   if (!entries.length) return '';
-  if (currentTime < entries[0].time) return '';
+  if (currentTime < entries[0].time) return '即将播放 · ' + entries[0].text;
   let low = 0;
   let high = entries.length - 1;
   let currentIndex = 0;
@@ -5065,17 +5066,58 @@ function showMusicTrackEditor(defaultTitle = '', defaultArtist = '', existingTra
       </div>`;
     overlay.querySelector('[data-field="title"]').value = defaultTitle;
     overlay.querySelector('[data-field="artist"]').value = defaultArtist;
-    overlay.querySelector('[data-lyrics-status]').textContent = existingTrack?.lyrics || existingTrack?.lrc ? '当前已有歌词，选择新文件可替换。' : '未选择歌词文件';
-    overlay.querySelector('[data-field="lyrics"]').addEventListener('change', event => {
-      event.target.parentElement.querySelector('[data-lyrics-status]').textContent = event.target.files?.[0]?.name || '未选择歌词文件';
+    const picker = overlay.querySelector('[data-field="lyrics"]');
+    const status = overlay.querySelector('[data-lyrics-status]');
+    const confirm = overlay.querySelector('[data-action="confirm"]');
+    const original = existingTrack?.lyrics || existingTrack?.lrc || '';
+    const existingCount = parseMusicLyrics(original).length;
+    const initial = existingCount ? `已保存 ${existingCount} 行同步歌词` : original ? '已有歌词或在线歌词链接' : '未添加歌词';
+    const paste = document.createElement('textarea');
+    paste.className = 'text_pole';
+    paste.rows = 3;
+    paste.setAttribute('aria-label', '粘贴或编辑 LRC 歌词');
+    paste.placeholder = '也可粘贴 LRC 歌词，如 [00:12.50]第一句';
+    picker.parentElement.after(paste, status);
+    status.setAttribute('aria-live', 'polite');
+    let revision = 0;
+    const validate = () => {
+      const lyrics = paste.value.trim();
+      const count = parseMusicLyrics(lyrics).length;
+      confirm.disabled = Boolean(lyrics && !count);
+      status.textContent = !lyrics ? initial : count ? `已识别 ${count} 行同步歌词，点击保存生效` : '未识别到带时间标签的歌词，请检查格式或清空输入。';
+    };
+    validate();
+    paste.addEventListener('input', () => { revision++; picker.value = ''; validate(); });
+    picker.addEventListener('change', async () => {
+      const file = picker.files?.[0];
+      if (!file) return;
+      const token = ++revision;
+      confirm.disabled = true;
+      status.textContent = '正在读取歌词…';
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (token !== revision) return;
+        const encoding = bytes[0] === 255 && bytes[1] === 254 ? 'utf-16le'
+          : bytes[0] === 254 && bytes[1] === 255 ? 'utf-16be' : 'utf-8';
+        let lyrics;
+        try { lyrics = new TextDecoder(encoding, { fatal: true }).decode(bytes); }
+        catch { lyrics = new TextDecoder('gb18030').decode(bytes); }
+        if (!lyrics.trim()) throw new Error();
+        paste.value = lyrics;
+        validate();
+      } catch {
+        if (token !== revision) return;
+        picker.value = '';
+        validate();
+        status.textContent = '歌词文件为空或读取失败，请重新选择或粘贴歌词。';
+      }
     });
     const close = value => { closeModalOverlay(overlay); resolve(value); };
     overlay.addEventListener('click', async event => {
       if (event.target.closest('[data-action="cancel"]')) close(null);
-      if (event.target.closest('[data-action="confirm"]')) {
-        const file = overlay.querySelector('[data-field="lyrics"]').files?.[0];
-        const lyrics = file ? await file.text() : '';
-        close({ title: normalizeTag(overlay.querySelector('[data-field="title"]').value), artist: normalizeTag(overlay.querySelector('[data-field="artist"]').value), lyrics, lyricsFileProvided: Boolean(file) });
+      if (event.target.closest('[data-action="confirm"]') && !confirm.disabled) {
+        const lyrics = paste.value.trim();
+        close({ title: normalizeTag(overlay.querySelector('[data-field="title"]').value), artist: normalizeTag(overlay.querySelector('[data-field="artist"]').value), lyrics, lyricsFileProvided: Boolean(lyrics) });
       }
     });
     mountModalOverlay(overlay);
@@ -6011,7 +6053,7 @@ async function addOnlineMusicResult(result, { download = false } = {}) {
     src = `tac-local://${id}`;
     source = 'local';
     [downloadedLyrics, downloadedCover] = await Promise.all([
-      downloadMusicLyrics(result.lrc || result.lyrics),
+      meta.lyricsFileProvided ? '' : downloadMusicLyrics(result.lrc || result.lyrics),
       downloadMusicCover(result.cover),
     ]);
   }
@@ -6024,6 +6066,7 @@ async function addOnlineMusicResult(result, { download = false } = {}) {
     lyrics: meta.lyricsFileProvided ? meta.lyrics : String(result.lyrics || ''),
     addedAt: new Date().toISOString(),
   };
+  if (meta.lyricsFileProvided) track.lrc = '';
   if (downloadedLyrics) {
     track.lyrics = downloadedLyrics;
     track.lrc = '';
@@ -6032,7 +6075,7 @@ async function addOnlineMusicResult(result, { download = false } = {}) {
   state.musicBindings.tracks.push(track);
   state.musicBindings.playlists[0].trackIds.push(track.id);
   if (Array.isArray(state.musicBindings.queueTrackIds)) state.musicBindings.queueTrackIds.push(track.id);
-  await saveMusicState();
+  if (!await saveMusicState()) throw new Error('歌曲保存失败，请保持角色卡打开并重试。');
   renderCharacterBindingPanel();
   notify('success', download ? `已下载到本地：${track.title}` : `已保存歌曲链接：${track.title}`);
   return true;
@@ -6210,16 +6253,21 @@ async function openMusicPlaylistModal() {
 }
 
 async function editMusicTrack(track) {
+  const context = getCurrentCharacterKey();
   const meta = await showMusicTrackEditor(track.title, track.artist, track);
   if (!meta) return;
+  track = getMusicTrack(track.id);
+  if (!track || context !== getCurrentCharacterKey()) return notify('error', '角色或歌曲已变更，请重新编辑。');
   track.title = meta.title || track.title;
   track.artist = meta.artist;
   if (meta.lyricsFileProvided) {
     track.lyrics = meta.lyrics;
     track.lrc = '';
   }
-  await saveMusicState();
+  if (!await saveMusicState().catch(() => false)) return notify('error', '歌曲保存失败，请保持角色卡打开并重试。');
+  updateMusicFloatingLyrics();
   renderCharacterBindingPanel();
+  if (meta.lyricsFileProvided) notify('success', `已保存 ${parseMusicLyrics(meta.lyrics).length} 行同步歌词。`);
 }
 
 async function loadMusicLyrics(track) {
@@ -6229,7 +6277,13 @@ async function loadMusicLyrics(track) {
   if (/^https?:\/\//i.test(track.lrc)) {
     try {
       const response = await fetch(track.lrc, { mode: 'cors' });
-      if (response.ok) track.lyrics = await response.text();
+      if (response.ok) {
+        const lyrics = await response.text();
+        const current = getMusicTrack(track.id);
+        if (!current || current.lrc !== track.lrc || current.lyrics) return current?.lyrics || '';
+        current.lyrics = lyrics;
+        track = current;
+      }
     } catch (error) {
       console.debug('TavernAssetClassifier: failed to load lyrics', error);
     }
@@ -6378,6 +6432,55 @@ function renderMusicFloatingPlayer() {
   updateMusicPlayerDom();
 }
 
+const externalMusicKey = 'tac.externalMusicProtection';
+let restoreMusicProtection = null;
+
+function setMusicProtection(enabled) {
+  restoreMusicProtection?.();
+  restoreMusicProtection = null;
+  if (!enabled) return;
+  try {
+    const session = navigator.audioSession;
+    if (!session) return;
+    const previousType = session.type;
+    session.type = 'ambient';
+    if (session.type !== 'ambient') return;
+    restoreMusicProtection = () => {
+      if (session.type === 'ambient') session.type = previousType;
+    };
+  } catch { /* The browser may reject ambient audio sessions. */ }
+}
+
+function createMusicProtectionButton() {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'menu_button tac-music-protection';
+  button.title = '保留酒馆提示音和音乐，请求与外部音频同时播放。对所有角色生效。';
+  if (!('audioSession' in navigator)) {
+    button.disabled = true;
+    button.textContent = '外放保护 · 浏览器不支持混音设置';
+    return button;
+  }
+  const refresh = () => {
+    button.setAttribute('aria-pressed', String(Boolean(restoreMusicProtection)));
+    button.textContent = restoreMusicProtection ? '外放保护 · 已开' : '外放保护 · 已关';
+  };
+  refresh();
+  button.addEventListener('click', () => {
+    const enabled = !restoreMusicProtection;
+    try { setMusicProtection(enabled); }
+    catch { return notify('warning', '浏览器未能恢复原来的音频设置。'); }
+    refresh();
+    if (enabled && !restoreMusicProtection) {
+      return notify('warning', '浏览器未接受混音请求，酒馆声音保持原设置。');
+    }
+    try { localStorage.setItem(externalMusicKey, enabled ? '1' : '0'); }
+    catch { notify('warning', '无法保存外放保护设置，仅本次生效。'); }
+    if (enabled) notify('info', '已开启混音模式，保留酒馆声音。外部音乐音量仍由系统控制。');
+  });
+  return button;
+}
+
 function renderMusicModule(bindings) {
   const music = bindings.music;
   state.musicBindings = music;
@@ -6401,6 +6504,7 @@ function renderMusicModule(bindings) {
   section.className = 'tac-binding-module tac-music-module';
   section.innerHTML = `<div class="tac-binding-module-head"><div class="tac-binding-module-title"><i class="fa-solid fa-compact-disc"></i> 角色专属音乐</div><div class="tac-music-module-actions"><button type="button" class="menu_button tac-music-add-button" data-action="add" title="添加歌曲"><i class="fa-solid fa-plus"></i><span>添加歌曲</span></button><button type="button" class="menu_button tac-binding-icon" data-action="floating" title="生成或隐藏悬浮播放器"><i class="fa-solid fa-up-right-and-down-left-from-center"></i></button></div></div><div class="tac-music-player-card"><div class="tac-music-current-track">选择歌曲开始播放</div><div class="tac-music-progress-row"><input class="tac-music-progress" type="range" min="0" max="100" step="0.1" value="0"><span class="tac-music-time">0:00 / 0:00</span></div><div class="tac-music-controls"><button type="button" class="menu_button" data-action="prev" title="上一首"><i class="fa-solid fa-backward-step"></i></button><button type="button" class="menu_button tac-music-play-toggle" data-action="play" title="播放"><i class="fa-solid fa-play"></i></button><button type="button" class="menu_button" data-action="next" title="下一首"><i class="fa-solid fa-forward-step"></i></button><button type="button" class="menu_button tac-music-mode" data-mode="sequence" title="顺序播放"><i class="fa-solid fa-list-ol"></i></button><button type="button" class="menu_button tac-binding-icon" data-action="playlist" title="选择播放歌曲"><i class="fa-solid fa-list-check"></i></button></div></div><details class="tac-music-track-details"><summary>全部歌曲（点击展开）</summary><div class="tac-music-track-list"></div></details>`;
   const audio = ensureMusicAudio();
+  section.querySelector('.tac-music-track-details').before(createMusicProtectionButton());
   section.querySelector('[data-action="play"]').addEventListener('click', () => void toggleMusicPlayback());
   section.querySelector('[data-action="prev"]').addEventListener('click', () => void playNextMusicTrack(-1));
   section.querySelector('[data-action="next"]').addEventListener('click', () => void playNextMusicTrack(1));
@@ -6937,6 +7041,8 @@ async function start() {
     await Promise.all([host.load().then(() => host.ready()), loadStyles()]);
     if (!getSettings()) throw new Error('酒馆扩展设置尚未就绪，请重试。');
     state.started = true;
+    try { if (localStorage.getItem(externalMusicKey) === '1') setMusicProtection(true); }
+    catch { /* Storage unavailable. Leave protection off by default. */ }
     bindHostEvent('APP_READY', retryPendingCharacterBindings);
     bindHostEvent('CHAT_CHANGED', () => {
       handleCharacterBindingContextChanged();

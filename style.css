@@ -1724,6 +1724,28 @@ html > #tac-music-track-playlist-modal {
   gap: 8px;
 }
 
+.tac-music-module > .tac-music-protection {
+  width: 100%;
+  margin: 0;
+  font-size: .88em;
+}
+
+.tac-music-protection[aria-pressed="true"] {
+  border-color: currentColor;
+  font-weight: bold;
+}
+
+#tac-music-track-modal .tac-music-form-fields {
+  min-height: 0;
+  overflow-y: auto;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#tac-music-track-modal textarea.text_pole {
+  min-height: 4.5em;
+  resize: vertical;
+}
+
 .tac-music-module > .tac-binding-module-head {
   display: flex !important;
   flex-direction: row !important;
