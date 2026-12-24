@@ -6451,19 +6451,29 @@ function setMusicProtection(enabled) {
   } catch { /* The browser may reject ambient audio sessions. */ }
 }
 
+function ensureGlobalAudioMixing() {
+  if (!restoreMusicProtection) return;
+  try {
+    const session = navigator.audioSession;
+    if (session.type !== 'ambient') session.type = 'ambient';
+    if (session.type === 'ambient') return;
+  } catch { /* The browser can revoke audio session access. */ }
+  notify('warning', '浏览器未能恢复全局混音，外部音乐可能受影响。');
+}
+
 function createMusicProtectionButton() {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'menu_button tac-music-protection';
-  button.title = '保留酒馆提示音和音乐，请求与外部音频同时播放。对所有角色生效。';
+  button.title = '对整个酒馆页面生效，无需打开角色卡或播放器。';
   if (!('audioSession' in navigator)) {
     button.disabled = true;
-    button.textContent = '外放保护 · 浏览器不支持混音设置';
+    button.textContent = '全局外放保护 · 浏览器不支持';
     return button;
   }
   const refresh = () => {
     button.setAttribute('aria-pressed', String(Boolean(restoreMusicProtection)));
-    button.textContent = restoreMusicProtection ? '外放保护 · 已开' : '外放保护 · 已关';
+    button.textContent = restoreMusicProtection ? '全局外放保护 · 已开' : '全局外放保护 · 已关';
   };
   refresh();
   button.addEventListener('click', () => {
@@ -6504,7 +6514,6 @@ function renderMusicModule(bindings) {
   section.className = 'tac-binding-module tac-music-module';
   section.innerHTML = `<div class="tac-binding-module-head"><div class="tac-binding-module-title"><i class="fa-solid fa-compact-disc"></i> 角色专属音乐</div><div class="tac-music-module-actions"><button type="button" class="menu_button tac-music-add-button" data-action="add" title="添加歌曲"><i class="fa-solid fa-plus"></i><span>添加歌曲</span></button><button type="button" class="menu_button tac-binding-icon" data-action="floating" title="生成或隐藏悬浮播放器"><i class="fa-solid fa-up-right-and-down-left-from-center"></i></button></div></div><div class="tac-music-player-card"><div class="tac-music-current-track">选择歌曲开始播放</div><div class="tac-music-progress-row"><input class="tac-music-progress" type="range" min="0" max="100" step="0.1" value="0"><span class="tac-music-time">0:00 / 0:00</span></div><div class="tac-music-controls"><button type="button" class="menu_button" data-action="prev" title="上一首"><i class="fa-solid fa-backward-step"></i></button><button type="button" class="menu_button tac-music-play-toggle" data-action="play" title="播放"><i class="fa-solid fa-play"></i></button><button type="button" class="menu_button" data-action="next" title="下一首"><i class="fa-solid fa-forward-step"></i></button><button type="button" class="menu_button tac-music-mode" data-mode="sequence" title="顺序播放"><i class="fa-solid fa-list-ol"></i></button><button type="button" class="menu_button tac-binding-icon" data-action="playlist" title="选择播放歌曲"><i class="fa-solid fa-list-check"></i></button></div></div><details class="tac-music-track-details"><summary>全部歌曲（点击展开）</summary><div class="tac-music-track-list"></div></details>`;
   const audio = ensureMusicAudio();
-  section.querySelector('.tac-music-track-details').before(createMusicProtectionButton());
   section.querySelector('[data-action="play"]').addEventListener('click', () => void toggleMusicPlayback());
   section.querySelector('[data-action="prev"]').addEventListener('click', () => void playNextMusicTrack(-1));
   section.querySelector('[data-action="next"]').addEventListener('click', () => void playNextMusicTrack(1));
@@ -6789,12 +6798,16 @@ function renderFeatureSettingsPanel() {
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
       </div>
       <div class="inline-drawer-content">
+          <div class="tac-settings-card tac-global-audio">
+            <small>适用于整个酒馆页面和所有角色。保留酒馆声音，尽量避免生成时压低其他应用的音乐音量。实际效果取决于浏览器和系统。</small>
+          </div>
         <div id="tac-character-binding-panel" class="tac-settings-card tac-character-binding-panel">
           <div id="tac-character-binding-body"></div>
         </div>
       </div>
     </div>
   `;
+  panel.querySelector('.tac-global-audio').prepend(createMusicProtectionButton());
   return panel;
 }
 
@@ -7041,8 +7054,7 @@ async function start() {
     await Promise.all([host.load().then(() => host.ready()), loadStyles()]);
     if (!getSettings()) throw new Error('酒馆扩展设置尚未就绪，请重试。');
     state.started = true;
-    try { if (localStorage.getItem(externalMusicKey) === '1') setMusicProtection(true); }
-    catch { /* Storage unavailable. Leave protection off by default. */ }
+    bindHostEvent('GENERATION_STARTED', ensureGlobalAudioMixing);
     bindHostEvent('APP_READY', retryPendingCharacterBindings);
     bindHostEvent('CHAT_CHANGED', () => {
       handleCharacterBindingContextChanged();
@@ -7084,5 +7096,8 @@ window.addEventListener('pagehide', event => {
   state.boundEvents = [];
 }, { once: true });
 
+// Apply the page-wide preference before character data or the player loads.
+try { if (localStorage.getItem(externalMusicKey) === '1') setMusicProtection(true); }
+catch { /* Storage unavailable. Leave protection off by default. */ }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => void start(), { once: true });
 else void start();

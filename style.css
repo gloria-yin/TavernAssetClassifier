@@ -1724,9 +1724,10 @@ html > #tac-music-track-playlist-modal {
   gap: 8px;
 }
 
-.tac-music-module > .tac-music-protection {
+#tac-extension-settings .tac-global-audio .tac-music-protection {
   width: 100%;
-  margin: 0;
+  margin: 0 0 6px;
+  white-space: normal;
   font-size: .88em;
 }
 
