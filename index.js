@@ -6461,34 +6461,24 @@ function ensureGlobalAudioMixing() {
   notify('warning', '浏览器未能恢复全局混音，外部音乐可能受影响。');
 }
 
-function createMusicProtectionButton() {
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'menu_button tac-music-protection';
-  button.title = '对整个酒馆页面生效，无需打开角色卡或播放器。';
+function bindMusicProtectionCheckbox(checkbox) {
+  checkbox.checked = Boolean(restoreMusicProtection);
   if (!('audioSession' in navigator)) {
-    button.disabled = true;
-    button.textContent = '全局外放保护 · 浏览器不支持';
-    return button;
+    checkbox.disabled = true;
+    checkbox.parentElement.title = '当前浏览器不支持混音设置';
+    return;
   }
-  const refresh = () => {
-    button.setAttribute('aria-pressed', String(Boolean(restoreMusicProtection)));
-    button.textContent = restoreMusicProtection ? '全局外放保护 · 已开' : '全局外放保护 · 已关';
-  };
-  refresh();
-  button.addEventListener('click', () => {
-    const enabled = !restoreMusicProtection;
+  checkbox.addEventListener('change', () => {
+    const enabled = checkbox.checked;
     try { setMusicProtection(enabled); }
     catch { return notify('warning', '浏览器未能恢复原来的音频设置。'); }
-    refresh();
+    finally { checkbox.checked = Boolean(restoreMusicProtection); }
     if (enabled && !restoreMusicProtection) {
       return notify('warning', '浏览器未接受混音请求，酒馆声音保持原设置。');
     }
     try { localStorage.setItem(externalMusicKey, enabled ? '1' : '0'); }
     catch { notify('warning', '无法保存外放保护设置，仅本次生效。'); }
-    if (enabled) notify('info', '已开启混音模式，保留酒馆声音。外部音乐音量仍由系统控制。');
   });
-  return button;
 }
 
 function renderMusicModule(bindings) {
@@ -6798,16 +6788,17 @@ function renderFeatureSettingsPanel() {
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
       </div>
       <div class="inline-drawer-content">
-          <div class="tac-settings-card tac-global-audio">
-            <small>适用于整个酒馆页面和所有角色。保留酒馆声音，尽量避免生成时压低其他应用的音乐音量。实际效果取决于浏览器和系统。</small>
-          </div>
+          <label class="checkbox_label">
+            <input type="checkbox" id="tac-global-audio">
+            <span>全局外放保护</span>
+          </label>
         <div id="tac-character-binding-panel" class="tac-settings-card tac-character-binding-panel">
           <div id="tac-character-binding-body"></div>
         </div>
       </div>
     </div>
   `;
-  panel.querySelector('.tac-global-audio').prepend(createMusicProtectionButton());
+  bindMusicProtectionCheckbox(panel.querySelector('#tac-global-audio'));
   return panel;
 }
 

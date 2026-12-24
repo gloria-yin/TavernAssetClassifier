@@ -1724,18 +1724,6 @@ html > #tac-music-track-playlist-modal {
   gap: 8px;
 }
 
-#tac-extension-settings .tac-global-audio .tac-music-protection {
-  width: 100%;
-  margin: 0 0 6px;
-  white-space: normal;
-  font-size: .88em;
-}
-
-.tac-music-protection[aria-pressed="true"] {
-  border-color: currentColor;
-  font-weight: bold;
-}
-
 #tac-music-track-modal .tac-music-form-fields {
   min-height: 0;
   overflow-y: auto;
