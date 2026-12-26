@@ -696,7 +696,9 @@
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  touch-action: pan-y;
   -webkit-overflow-scrolling: touch;
+  will-change: scroll-position;
   opacity: 1 !important;
 }
 
@@ -706,6 +708,12 @@
 
 .tac-theme-picker-menu[hidden] {
   display: none !important;
+}
+
+.tac-theme-picker-sentinel {
+  grid-column: 1 / -1;
+  height: 1px;
+  pointer-events: none;
 }
 
 .tac-theme-picker-item {
@@ -720,6 +728,9 @@
   margin: 0 !important;
   padding: 0 !important;
   overflow: hidden;
+  contain: layout style paint;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 196px;
   border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
   border-radius: 7px;
   background: rgba(255, 255, 255, 0.05);
@@ -728,14 +739,28 @@
   text-align: left;
   cursor: pointer;
   user-select: none;
+  touch-action: pan-y;
   -webkit-tap-highlight-color: transparent;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
 }
 
-.tac-theme-picker-item:hover {
-  border-color: var(--SmartThemeQuoteColor, #4a90e2);
-  box-shadow: 0 5px 14px rgba(0, 0, 0, 0.24);
-  transform: translateY(-1px);
+@media (hover: hover) and (pointer: fine) {
+  .tac-theme-picker-item {
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+  }
+
+  .tac-theme-picker-item:hover {
+    border-color: var(--SmartThemeQuoteColor, #4a90e2);
+    box-shadow: 0 5px 14px rgba(0, 0, 0, 0.24);
+    transform: translateY(-1px);
+  }
+
+  .tac-theme-picker-thumbnail {
+    transition: transform 0.22s ease;
+  }
+
+  .tac-theme-picker-item:hover .tac-theme-picker-thumbnail {
+    transform: scale(1.035);
+  }
 }
 
 .tac-theme-picker-item.is-selected {
@@ -762,11 +787,6 @@
   width: 100% !important;
   height: 100% !important;
   object-fit: cover;
-  transition: transform 0.22s ease;
-}
-
-.tac-theme-picker-item:hover .tac-theme-picker-thumbnail {
-  transform: scale(1.035);
 }
 
 .tac-theme-picker-caption {
@@ -1107,7 +1127,6 @@
   flex-shrink: 0;
   margin-right: 5px;
   color: #ffc12e;
-  filter: drop-shadow(0 0 4px rgba(255, 193, 46, 0.55));
 }
 
 .tac-theme-picker-check {

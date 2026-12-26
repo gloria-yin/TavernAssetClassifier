@@ -42,6 +42,7 @@ const state = {
   themePickerRenderToken: 0,
   themePickerObserver: null,
   themePickerScrollCleanup: null,
+  themePickerRenderedSignature: '',
   themeDrawerObserver: null,
   themePaletteCache: new Map(),
   themePaletteSummaries: null,
@@ -1663,6 +1664,39 @@ async function getThemePreviewBlob(themeName) {
   }
 }
 
+async function getThemePreviewBlobsBatch(themeNames) {
+  const result = new Map();
+  const names = Array.isArray(themeNames) ? themeNames.filter(Boolean) : [];
+  if (!names.length) return result;
+  try {
+    const db = await openThemePreviewDatabase();
+    await new Promise(resolve => {
+      const tx = db.transaction(THEME_PREVIEW_STORE_NAME, 'readonly');
+      const store = tx.objectStore(THEME_PREVIEW_STORE_NAME);
+      let remaining = names.length;
+      const doneOne = () => {
+        remaining -= 1;
+        if (remaining <= 0) resolve();
+      };
+      names.forEach(name => {
+        try {
+          const req = store.get(name);
+          req.onsuccess = () => {
+            if (req.result) result.set(name, req.result);
+            doneOne();
+          };
+          req.onerror = doneOne;
+        } catch {
+          doneOne();
+        }
+      });
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch { /* Return partial/empty map when IndexedDB is unavailable. */ }
+  return result;
+}
+
 async function saveThemePreviewBlob(themeName, blob) {
   if (!themeName || !blob) return false;
   try {
@@ -2804,8 +2838,8 @@ async function captureCurrentThemeThumbnail({ allowSyntheticIfEmpty = false } = 
     }
 
     const vw = Math.max(280, window.innerWidth || document.documentElement.clientWidth || 390);
-    const OUT_W = 420;
-    const OUT_H = 420;
+    const OUT_W = 320;
+    const OUT_H = 320;
 
     const mesRect = primaryMes.getBoundingClientRect();
     const mesW = Math.max(220, Math.round(mesRect.width || (vw - 20)));
@@ -3358,9 +3392,9 @@ async function canvasToPreviewBlob(canvas) {
   let blob = null;
   if (typeof canvas.toBlob === 'function') {
     try {
-      blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.80));
+      blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.76));
       if (!blob || blob.type === 'image/png') {
-        blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+        blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.80));
       }
     } catch {
       blob = null;
@@ -3368,7 +3402,7 @@ async function canvasToPreviewBlob(canvas) {
   }
   if (!blob || blob.size === 0) {
     try {
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.80);
       blob = dataUrlToBlob(dataUrl);
     } catch {
       blob = null;
@@ -3693,7 +3727,9 @@ function scheduleThemePreviewAutoCapture(targetThemeName = getCurrentThemeName()
   }
   state.themePreviewCaptureTimer = setTimeout(async () => {
     state.themePreviewCaptureTimer = null;
-    if (document.hidden || state.themePreviewCapturing) {
+    const pickerMenu = document.querySelector('#tac-theme-picker-menu');
+    const isMenuOpen = Boolean(pickerMenu && !pickerMenu.hidden);
+    if (document.hidden || state.themePreviewCapturing || isMenuOpen) {
       if (retriesLeft > 0) {
         scheduleThemePreviewAutoCapture(themeName, { delayMs: 1500, force, retriesLeft: retriesLeft - 1 });
       }
@@ -3770,6 +3806,8 @@ function appendThemePickerContent(container, name, fallback = name) {
   container.replaceChildren(title, tags);
 }
 
+const THEME_PICKER_CHUNK_SIZE = 16;
+
 function positionThemePickerMenu(picker) {
   const trigger = picker?.querySelector('.tac-theme-picker-trigger');
   const menu = document.querySelector('#tac-theme-picker-menu');
@@ -3781,59 +3819,162 @@ function positionThemePickerMenu(picker) {
   const openAbove = spaceBelow < 240 && spaceAbove > spaceBelow;
   const desiredWidth = Math.min(Math.max(rect.width, 280), window.innerWidth - margin * 2);
   const left = Math.max(margin, Math.min(rect.left, window.innerWidth - margin - desiredWidth));
+  const maxAllowed = Math.max(260, Math.round(window.innerHeight * 0.72));
   menu.style.left = `${left}px`;
   menu.style.width = `${desiredWidth}px`;
-  menu.style.maxHeight = `${Math.max(140, Math.min(540, openAbove ? spaceAbove - 6 : spaceBelow - 6))}px`;
+  menu.style.maxHeight = `${Math.max(140, Math.min(maxAllowed, openAbove ? spaceAbove - 6 : spaceBelow - 6))}px`;
   menu.style.top = openAbove ? 'auto' : `${rect.bottom + 4}px`;
   menu.style.bottom = openAbove ? `${window.innerHeight - rect.top + 4}px` : 'auto';
 }
 
-async function hydrateThemePickerCardMedia(card, token) {
-  const media = card?.querySelector('.tac-theme-picker-media');
-  if (!media || media.dataset.hydrated === '1' || media.dataset.hydrating === '1') return;
-  const themeName = card.dataset.themeName;
-  const displayName = card.dataset.themeLabel || themeName;
-  if (!themeName) return;
-  media.dataset.hydrating = '1';
+async function hydrateThemePickerCardsBatch(cards, token) {
+  const pending = cards.filter(card => {
+    const media = card?.querySelector('.tac-theme-picker-media');
+    return media && media.dataset.hydrated !== '1' && media.dataset.hydrating !== '1' && card.dataset.themeName;
+  });
+  if (!pending.length) return;
+  pending.forEach(card => {
+    const media = card.querySelector('.tac-theme-picker-media');
+    if (media) media.dataset.hydrating = '1';
+  });
   try {
     await ensureThemePreviewKeysLoaded();
-    if (token !== state.themePickerRenderToken || !card.isConnected) return;
-    if (state.themePreviewKeys.has(themeName)) {
-      const blob = await getThemePreviewBlob(themeName);
-      if (token !== state.themePickerRenderToken || !card.isConnected) return;
+    if (token !== state.themePickerRenderToken) return;
+    const namesWithPreview = pending
+      .map(card => card.dataset.themeName)
+      .filter(name => state.themePreviewKeys.has(name));
+    const blobsMap = namesWithPreview.length ? await getThemePreviewBlobsBatch(namesWithPreview) : new Map();
+    if (token !== state.themePickerRenderToken) return;
+
+    for (const card of pending) {
+      if (!card.isConnected) continue;
+      const media = card.querySelector('.tac-theme-picker-media');
+      if (!media) continue;
+      const themeName = card.dataset.themeName;
+      const displayName = card.dataset.themeLabel || themeName;
+      const blob = blobsMap.get(themeName);
       if (blob) {
         const imageUrl = URL.createObjectURL(blob);
         state.themePickerPreviewUrls.push(imageUrl);
         const img = document.createElement('img');
         img.className = 'tac-theme-picker-thumbnail';
+        img.loading = 'lazy';
+        img.decoding = 'async';
         img.src = imageUrl;
         img.alt = `${displayName} 的预览图`;
         media.replaceChildren(img);
-        media.dataset.hydrated = '1';
-        return;
+      } else {
+        const palette = getResolvedOfflineThemePalette(themeName);
+        media.replaceChildren(createOfflineMiniPreviewElement(displayName, palette));
       }
+      media.dataset.hydrated = '1';
     }
-    const palette = getResolvedOfflineThemePalette(themeName);
-    media.replaceChildren(createOfflineMiniPreviewElement(displayName, palette));
-    media.dataset.hydrated = '1';
   } finally {
-    delete media.dataset.hydrating;
+    pending.forEach(card => {
+      const media = card?.querySelector('.tac-theme-picker-media');
+      if (media) delete media.dataset.hydrating;
+    });
   }
 }
 
-function renderThemePickerMenu() {
+function createThemePickerCardElement(value, currentValue, picker, menu) {
+  const source = state.allThemeOptions.find(item => item.value === value);
+  const label = source?.text || value;
+  const record = getThemeRecordForTheme(value);
+
+  const item = document.createElement('div');
+  item.className = `tac-theme-picker-item${value === currentValue ? ' is-selected' : ''}`;
+  item.dataset.themeName = value;
+  item.dataset.themeLabel = label;
+  item.setAttribute('role', 'option');
+  item.tabIndex = 0;
+  item.setAttribute('aria-selected', String(value === currentValue));
+
+  const media = document.createElement('div');
+  media.className = 'tac-theme-picker-media';
+
+  const caption = document.createElement('div');
+  caption.className = 'tac-theme-picker-caption';
+
+  const captionHead = document.createElement('div');
+  captionHead.className = 'tac-theme-picker-caption-head';
+
+  const title = document.createElement('span');
+  title.className = 'tac-theme-picker-entry-name';
+  title.title = label;
+  if (record?.favorite) {
+    const favorite = document.createElement('i');
+    favorite.className = 'fa-solid fa-star tac-theme-picker-favorite';
+    favorite.title = '已收藏';
+    title.append(favorite);
+  }
+  const titleText = document.createElement('span');
+  titleText.textContent = label;
+  title.append(titleText);
+
+  const activeDot = document.createElement('span');
+  activeDot.className = 'tac-theme-picker-active-dot';
+  activeDot.title = '当前正在使用';
+
+  captionHead.append(title, activeDot);
+  caption.append(captionHead);
+
+  const tags = document.createElement('span');
+  tags.className = 'tac-theme-picker-entry-tags';
+  ['color', 'avatar', 'style', 'topic'].forEach(category => {
+    uniqueTags(record?.[category]).forEach(tag => tags.append(makeThemePickerTag(category, tag)));
+  });
+  if (tags.childElementCount > 0) {
+    caption.append(tags);
+  }
+
+  const activateCard = event => {
+    if (Number(menu.dataset.suppressClickUntil || 0) > Date.now()) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    selectTheme(value, { preserveSettingsDrawer: true });
+    setThemePickerOpen(picker, false);
+    renderThemePicker();
+  };
+
+  item.append(media, caption);
+  item.addEventListener('click', activateCard);
+  item.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    activateCard(event);
+  });
+  return item;
+}
+
+function renderThemePickerMenu({ force = false } = {}) {
   const picker = document.querySelector('#tac-theme-picker');
   const select = getThemeSelect();
   const menu = document.querySelector('#tac-theme-picker-menu');
   if (!picker || !select || !menu) return;
 
+  const currentValue = getCurrentThemeName();
+  const visibleValues = Array.from(select.options).map(option => option.value).filter(Boolean);
+  const nextSignature = visibleValues.join('\u0000');
+
+  if (!force && state.themePickerRenderedSignature === nextSignature && menu.childElementCount > 0) {
+    menu.querySelectorAll('.tac-theme-picker-item').forEach(card => {
+      const selected = card.dataset.themeName === currentValue;
+      card.classList.toggle('is-selected', selected);
+      card.setAttribute('aria-selected', String(selected));
+    });
+    return;
+  }
+
   const token = ++state.themePickerRenderToken;
+  state.themePickerRenderedSignature = nextSignature;
   disconnectThemePickerObserver();
   revokeThemePickerPreviewUrls();
   menu.innerHTML = '';
 
-  const currentValue = getCurrentThemeName();
-  const visibleValues = Array.from(select.options).map(option => option.value).filter(Boolean);
   if (!visibleValues.length) {
     const empty = document.createElement('div');
     empty.className = 'tac-theme-picker-empty';
@@ -3842,113 +3983,67 @@ function renderThemePickerMenu() {
     return;
   }
 
-  const cards = [];
-  visibleValues.forEach(value => {
-    const source = state.allThemeOptions.find(item => item.value === value);
-    const label = source?.text || value;
-    const record = getThemeRecordForTheme(value);
+  let renderedCount = 0;
+  let sentinel = null;
 
-    const item = document.createElement('div');
-    item.className = `tac-theme-picker-item${value === currentValue ? ' is-selected' : ''}`;
-    item.dataset.themeName = value;
-    item.dataset.themeLabel = label;
-    item.setAttribute('role', 'option');
-    item.tabIndex = 0;
-    item.setAttribute('aria-selected', String(value === currentValue));
-
-    const media = document.createElement('div');
-    media.className = 'tac-theme-picker-media';
-
-    const caption = document.createElement('div');
-    caption.className = 'tac-theme-picker-caption';
-
-    const captionHead = document.createElement('div');
-    captionHead.className = 'tac-theme-picker-caption-head';
-
-    const title = document.createElement('span');
-    title.className = 'tac-theme-picker-entry-name';
-    title.title = label;
-    if (record?.favorite) {
-      const favorite = document.createElement('i');
-      favorite.className = 'fa-solid fa-star tac-theme-picker-favorite';
-      favorite.title = '已收藏';
-      title.append(favorite);
-    }
-    const titleText = document.createElement('span');
-    titleText.textContent = label;
-    title.append(titleText);
-
-    const activeDot = document.createElement('span');
-    activeDot.className = 'tac-theme-picker-active-dot';
-    activeDot.title = '当前正在使用';
-
-    captionHead.append(title, activeDot);
-    caption.append(captionHead);
-
-    const tags = document.createElement('span');
-    tags.className = 'tac-theme-picker-entry-tags';
-    ['color', 'avatar', 'style', 'topic'].forEach(category => {
-      uniqueTags(record?.[category]).forEach(tag => tags.append(makeThemePickerTag(category, tag)));
+  const appendNextChunk = () => {
+    if (token !== state.themePickerRenderToken || renderedCount >= visibleValues.length) return;
+    const slice = visibleValues.slice(renderedCount, renderedCount + THEME_PICKER_CHUNK_SIZE);
+    renderedCount += slice.length;
+    const fragment = document.createDocumentFragment();
+    const newCards = slice.map(value => {
+      const card = createThemePickerCardElement(value, currentValue, picker, menu);
+      fragment.append(card);
+      return card;
     });
-    if (tags.childElementCount > 0) {
-      caption.append(tags);
+    if (sentinel && sentinel.parentElement === menu) {
+      menu.insertBefore(fragment, sentinel);
+    } else {
+      menu.append(fragment);
     }
+    if (renderedCount >= visibleValues.length && sentinel) {
+      sentinel.remove();
+      sentinel = null;
+      disconnectThemePickerObserver();
+    }
+    void hydrateThemePickerCardsBatch(newCards, token);
+  };
 
-    const activateCard = event => {
-      event.preventDefault();
-      event.stopPropagation();
-      selectTheme(value, { preserveSettingsDrawer: true });
-      setThemePickerOpen(picker, false);
-      renderThemePicker();
-    };
+  if (visibleValues.length > THEME_PICKER_CHUNK_SIZE) {
+    sentinel = document.createElement('div');
+    sentinel.className = 'tac-theme-picker-sentinel';
+    sentinel.setAttribute('aria-hidden', 'true');
+    menu.append(sentinel);
+  }
 
-    item.append(media, caption);
-    item.addEventListener('click', activateCard);
-    item.addEventListener('keydown', event => {
-      if (event.key !== 'Enter' && event.key !== ' ') return;
-      activateCard(event);
-    });
-    menu.append(item);
-    cards.push(item);
-  });
+  appendNextChunk();
 
-  const immediateCount = 12;
-  cards.slice(0, immediateCount).forEach(card => {
-    void hydrateThemePickerCardMedia(card, token);
-  });
-
-  if (cards.length > immediateCount) {
-    const hydrateVisibleOnScroll = () => {
-      if (token !== state.themePickerRenderToken || menu.hidden) return;
-      const menuRect = menu.getBoundingClientRect();
-      const topBound = menuRect.top - 260;
-      const bottomBound = menuRect.bottom + 260;
-      for (const card of cards) {
-        const media = card.querySelector('.tac-theme-picker-media');
-        if (!media || media.dataset.hydrated === '1' || media.dataset.hydrating === '1') continue;
-        const rect = card.getBoundingClientRect();
-        if (rect.bottom >= topBound && rect.top <= bottomBound) {
-          void hydrateThemePickerCardMedia(card, token);
+  if (renderedCount < visibleValues.length && sentinel) {
+    let scrollRaf = 0;
+    const onMenuScroll = () => {
+      if (scrollRaf || token !== state.themePickerRenderToken || menu.hidden) return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        if (token !== state.themePickerRenderToken || menu.hidden) return;
+        if (menu.scrollTop + menu.clientHeight >= menu.scrollHeight - 360) {
+          appendNextChunk();
         }
-      }
+      });
     };
-    menu.addEventListener('scroll', hydrateVisibleOnScroll, { passive: true });
-    state.themePickerScrollCleanup = () => menu.removeEventListener('scroll', hydrateVisibleOnScroll);
+    menu.addEventListener('scroll', onMenuScroll, { passive: true });
+    state.themePickerScrollCleanup = () => {
+      if (scrollRaf) cancelAnimationFrame(scrollRaf);
+      menu.removeEventListener('scroll', onMenuScroll);
+    };
 
     if (typeof IntersectionObserver === 'function') {
       const observer = new IntersectionObserver(entries => {
-        entries.forEach(entry => {
-          if (!entry.isIntersecting) return;
-          observer.unobserve(entry.target);
-          void hydrateThemePickerCardMedia(entry.target, token);
-        });
-      }, { root: menu, rootMargin: '240px 0px' });
+        if (entries.some(entry => entry.isIntersecting)) {
+          appendNextChunk();
+        }
+      }, { root: menu, rootMargin: '320px 0px' });
       state.themePickerObserver = observer;
-      cards.slice(immediateCount).forEach(card => observer.observe(card));
-    } else {
-      cards.slice(immediateCount).forEach(card => {
-        void hydrateThemePickerCardMedia(card, token);
-      });
+      observer.observe(sentinel);
     }
   }
 }
@@ -3962,11 +4057,16 @@ function setThemePickerOpen(picker, open) {
   menu.hidden = !open;
   if (open) {
     positionThemePickerMenu(picker);
-    renderThemePickerMenu();
+    renderThemePickerMenu({ force: true });
   } else {
     state.themePickerRenderToken += 1;
+    state.themePickerRenderedSignature = '';
     disconnectThemePickerObserver();
     revokeThemePickerPreviewUrls();
+    const activeTheme = getCurrentThemeName();
+    if (activeTheme && !state.themePreviewKeys.has(activeTheme)) {
+      scheduleThemePreviewAutoCapture(activeTheme, { delayMs: 800, retriesLeft: 2 });
+    }
   }
 }
 
@@ -3982,7 +4082,7 @@ function renderThemePicker() {
 
   const menu = document.querySelector('#tac-theme-picker-menu');
   if (!menu || menu.hidden) return;
-  renderThemePickerMenu();
+  renderThemePickerMenu({ force: false });
 }
 
 function mountThemePicker(themeRow) {
@@ -4009,9 +4109,38 @@ function mountThemePicker(themeRow) {
   select.before(picker);
   document.documentElement.append(menu);
 
-  ['pointerdown', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'click'].forEach(eventName => {
+  ['pointerdown', 'touchstart', 'touchend'].forEach(eventName => {
+    menu.addEventListener(eventName, event => event.stopPropagation(), { passive: true });
+  });
+  ['mousedown', 'mouseup', 'click'].forEach(eventName => {
     menu.addEventListener(eventName, event => event.stopPropagation());
   });
+
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchMoved = false;
+  menu.addEventListener('touchstart', event => {
+    const t = event.touches?.[0];
+    if (!t) return;
+    touchStartX = t.clientX;
+    touchStartY = t.clientY;
+    touchMoved = false;
+  }, { passive: true });
+  menu.addEventListener('touchmove', event => {
+    if (touchMoved) return;
+    const t = event.touches?.[0];
+    if (!t) return;
+    if (Math.hypot(t.clientX - touchStartX, t.clientY - touchStartY) > 8) {
+      touchMoved = true;
+      menu.dataset.suppressClickUntil = String(Date.now() + 360);
+    }
+  }, { passive: true });
+  menu.addEventListener('touchend', () => {
+    if (touchMoved) {
+      menu.dataset.suppressClickUntil = String(Date.now() + 360);
+      touchMoved = false;
+    }
+  }, { passive: true });
 
   picker.querySelector('.tac-theme-picker-trigger').addEventListener('click', event => {
     event.preventDefault();
@@ -4278,24 +4407,27 @@ async function autoTagAllThemeMetadata() {
     });
     if (!response.ok) throw new Error(`settings failed: ${response.status}`);
     const data = await response.json();
+    const themes = Array.isArray(data.themes) ? data.themes : [];
     let changed = 0;
-    let palettesUpdated = 0;
-    (Array.isArray(data.themes) ? data.themes : []).forEach(theme => {
+    const CHUNK = 20;
+    for (let index = 0; index < themes.length; index += 1) {
+      const theme = themes[index];
+      themes[index] = null;
       const themeName = normalizeTag(theme?.name);
       const option = state.allThemeOptions.find(item => item.value === themeName || item.text === themeName);
       const resolvedName = option?.value || themeName;
       if (resolvedName && theme) {
         cacheThemePaletteSummary(resolvedName, theme);
-        palettesUpdated += 1;
       }
       const record = getThemeRecord(resolvedName);
       if (record && applyInferredThemeTags(record, theme)) changed += 1;
-    });
+      if ((index + 1) % CHUNK === 0 && index + 1 < themes.length) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+    }
     if (changed) {
       saveSettings();
       scheduleRefresh();
-    } else if (palettesUpdated) {
-      renderThemePicker();
     }
   } catch (error) {
     console.warn('TavernAssetClassifier: failed to auto-tag theme metadata', error);
@@ -6639,6 +6771,7 @@ function destroyBeautifyFeature({ restoreOptions = true } = {}) {
     state.themePreviewCaptureTimer = null;
   }
   state.themePickerRenderToken += 1;
+  state.themePickerRenderedSignature = '';
   disconnectThemePickerObserver();
   revokeThemePickerPreviewUrls();
   state.observer?.disconnect();
